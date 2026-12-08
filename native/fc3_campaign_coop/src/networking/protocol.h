@@ -174,6 +174,15 @@ struct EntityDeathPayload {
     uint8_t killer_slot;
 };
 
+struct EntitySpawnPayload {
+    uint64_t net_id;
+    uint8_t owner_slot;
+    uint8_t kind; // 1 = NPC, 2 = Vehicle, 3 = Weapon/Pickup, 4 = Generic
+    float pos[3];
+    float yaw;
+    char archetype[64];
+};
+
 struct WorldTimePayload {
     uint8_t hour;
     uint8_t minute;

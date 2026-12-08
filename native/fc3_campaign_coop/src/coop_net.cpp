@@ -99,6 +99,7 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         cutscene_skip_voters_ = 0;
         cutscene_skip_required_ = 0;
         pending_combat_.clear();
+        pending_spawns_.clear();
         pending_missions_.clear();
         pending_world_progress_.clear();
         has_pending_world_time_ = false;
@@ -106,6 +107,7 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         has_host_mission_state_ = false;
         host_world_progress_.clear();
         host_dead_entities_.clear();
+        host_dynamic_spawns_.clear();
         seen_mission_events_.clear();
 
         if (cfg_.is_host) {
@@ -364,6 +366,11 @@ void CoopNet::queue_rejoin_catchup_locked(uint8_t slot, uint64_t now, std::vecto
             peer.addr_ipv4, peer.port, ch, COOP_PROTO_VER, 0,
             PacketType::EntityDeath, PKT_FLAG_RELIABLE, 0, &dp, sizeof(dp), now));
     }
+    for (const auto& sp : host_dynamic_spawns_) {
+        out.push_back(build_datagram_locked(
+            peer.addr_ipv4, peer.port, ch, COOP_PROTO_VER, 0,
+            PacketType::EntitySpawn, PKT_FLAG_RELIABLE, 0, &sp, sizeof(sp), now));
+    }
 }
 
 void CoopNet::publish_local_transform(PlayerTransformPayload tf) {
@@ -586,6 +593,29 @@ void CoopNet::broadcast_entity_death(uint64_t target_net_id, uint8_t killer_slot
     }
     EntityDeathPayload dp{target_net_id, killer_slot};
     send_reliable_to_all(PacketType::EntityDeath, &dp, sizeof(dp));
+}
+
+void CoopNet::broadcast_entity_spawn(const EntitySpawnPayload& sp) {
+    if (!running_.load()) return;
+    if (cfg_.is_host) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (host_dynamic_spawns_.size() < 128) {
+            bool seen = false;
+            for (const auto& ex : host_dynamic_spawns_) {
+                if (ex.net_id == sp.net_id) { seen = true; break; }
+            }
+            if (!seen) host_dynamic_spawns_.push_back(sp);
+        }
+    }
+    send_reliable_to_all(PacketType::EntitySpawn, &sp, sizeof(sp));
+}
+
+bool CoopNet::consume_entity_spawn(EntitySpawnPayload& out) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (pending_spawns_.empty()) return false;
+    out = pending_spawns_.front();
+    pending_spawns_.erase(pending_spawns_.begin());
+    return true;
 }
 
 bool CoopNet::consume_combat_event(ActionReqPayload& out) {
@@ -1107,6 +1137,14 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             std::lock_guard<std::mutex> lock(mtx_);
             if (pending_combat_.size() < 64) {
                 pending_combat_.push_back(req);
+            }
+        } else if (ptype == PacketType::EntitySpawn && hdr.payload_len >= sizeof(EntitySpawnPayload)) {
+            EntitySpawnPayload sp{};
+            std::memcpy(&sp, payload, sizeof(sp));
+            sp.archetype[sizeof(sp.archetype) - 1] = '\0';
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (pending_spawns_.size() < 64) {
+                pending_spawns_.push_back(sp);
             }
         } else if (ptype == PacketType::EntityDeath && hdr.payload_len >= sizeof(EntityDeathPayload)) {
             EntityDeathPayload dp{};

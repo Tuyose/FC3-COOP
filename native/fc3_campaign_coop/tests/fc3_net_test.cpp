@@ -529,6 +529,14 @@ void test_rejoin_catchup_and_4p_stress() {
     constexpr uint64_t kDeadEnemyId = 13081874663062799999ULL;
     host.broadcast_entity_death(kDeadEnemyId, 0);
 
+    fc3coop::EntitySpawnPayload dyn_sp{};
+    dyn_sp.net_id = host.entity_ids().alloc_dynamic_net_id(0);
+    dyn_sp.owner_slot = 0;
+    dyn_sp.kind = 3;
+    dyn_sp.pos[0] = 10.0f; dyn_sp.pos[1] = 20.0f; dyn_sp.pos[2] = 30.0f;
+    std::strncpy(dyn_sp.archetype, "weapons:FC3/AK47", sizeof(dyn_sp.archetype) - 1);
+    host.broadcast_entity_spawn(dyn_sp);
+
     fc3coop::Config late_cfg = host_cfg;
     late_cfg.is_host = false;
     late_cfg.player_name = "LateJoiner";
@@ -545,13 +553,16 @@ void test_rejoin_catchup_and_4p_stress() {
     fc3coop::WorldTimePayload wt{};
     fc3coop::ActionReqPayload dead_ev{};
     fc3coop::MissionStatePayload rx_ms{};
+    fc3coop::EntitySpawnPayload rx_sp{};
     CHECK(wait_until([&]() { return late.consume_world_time(wt); }));
     CHECK(wait_until([&]() { return late.consume_combat_event(dead_ev); }));
     CHECK(wait_until([&]() { return late.consume_mission_event(rx_ms); }));
+    CHECK(wait_until([&]() { return late.consume_entity_spawn(rx_sp); }));
     CHECK(wait_until([&]() { return got_mission.load() && got_progress.load(); }));
     CHECK(wt.hour == 19 && wt.minute == 45 && wt.second == 30);
     CHECK(dead_ev.kind == 2 && dead_ev.target_net_id == kDeadEnemyId);
     CHECK(rx_ms.mission_hash == 0xA1B2C3D4u && rx_ms.stage_hash == 0x00000002u && rx_ms.state == 2);
+    CHECK(rx_sp.net_id == dyn_sp.net_id && std::string(rx_sp.archetype) == "weapons:FC3/AK47");
     // Re-broadcasting exact same event_id MUST be deduplicated and NOT queued again on late joiner
     host.broadcast_mission(ms);
     Sleep(100);

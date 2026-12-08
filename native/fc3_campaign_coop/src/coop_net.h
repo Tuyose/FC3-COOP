@@ -118,9 +118,11 @@ public:
     bool consume_cutscene_skip_exec(uint8_t* out_voters = nullptr, uint8_t* out_required = nullptr);
     void get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required) const;
 
-    // Host-authoritative combat, entity death, and shared world time sync (reliable)
+    // Host-authoritative combat, entity lifecycle, and shared world time sync (reliable)
     void send_action_req(uint8_t kind, uint64_t target_net_id, float value);
     void broadcast_entity_death(uint64_t target_net_id, uint8_t killer_slot);
+    void broadcast_entity_spawn(const EntitySpawnPayload& sp);
+    bool consume_entity_spawn(EntitySpawnPayload& out);
     bool consume_combat_event(ActionReqPayload& out);
     void publish_world_time(uint8_t hour, uint8_t minute, uint8_t second);
     bool consume_world_time(WorldTimePayload& out);
@@ -212,6 +214,7 @@ private:
     uint8_t cutscene_skip_required_ = 0;
 
     std::vector<ActionReqPayload> pending_combat_;
+    std::vector<EntitySpawnPayload> pending_spawns_;
     std::vector<MissionStatePayload> pending_missions_;
     std::vector<WorldProgressPayload> pending_world_progress_;
     WorldTimePayload pending_world_time_{};
@@ -225,6 +228,7 @@ private:
     bool has_host_mission_state_ = false;
     std::vector<WorldProgressPayload> host_world_progress_;
     std::vector<uint64_t> host_dead_entities_;
+    std::vector<EntitySpawnPayload> host_dynamic_spawns_;
     std::unordered_set<uint32_t> seen_mission_events_;
 };
 
