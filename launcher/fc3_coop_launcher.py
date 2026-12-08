@@ -59,23 +59,16 @@ def load_saved_game_dir() -> Path | None:
     return None
 
 
-def find_bgfc3_launcher() -> Path | None:
-    for candidate in (
-        _ROOT_DIR / "bgFC3" / "bgFC3Launcher.exe",
-        _ROOT_DIR / "dist" / "FC3SeamlessCoop" / "bgFC3" / "bgFC3Launcher.exe",
-        _ROOT_DIR / "vendor" / "bgFC3" / "bgFC3" / "bgFC3Launcher.exe",
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def find_mod_payload_dir() -> Path:
-    """Locate the packaged mod/ directory relative to this launcher."""
-    for candidate in (_ROOT_DIR / "mod", _ROOT_DIR / "dist" / "FC3SeamlessCoop" / "mod"):
+    """Locate the packaged mod directory relative to this launcher."""
+    for candidate in (
+        _ROOT_DIR / "dist" / "CampaignCoop",
+        _ROOT_DIR / "dist" / "PuppetProofSkip",
+        _ROOT_DIR / "mod",
+    ):
         if candidate.is_dir():
             return candidate
-    return _ROOT_DIR / "mod"
+    return _ROOT_DIR / "dist" / "CampaignCoop"
 
 
 def detect_network_addresses() -> list[dict[str, str]]:
@@ -177,20 +170,10 @@ def install_mod(game_dir: Path, mod_payload_dir: Path) -> dict[str, Any]:
             shutil.copy2(src, dst)
         except PermissionError as exc:
             raise PermissionError(
-                f"Cannot overwrite {rel} because Far Cry 3 (or bgFC3) is currently running. "
+                f"Cannot overwrite {rel} because Far Cry 3 is currently running. "
                 "Please close the game completely and try again."
             ) from exc
         installed_files.append(rel)
-
-    # bgFC3's upc_r1_loader.dll is a proxy that loads the original Ubisoft loader as upc_r1_loader.ubisoft.dll
-    orig_upc = backup_root / "files" / "bin" / "upc_r1_loader.dll"
-    ubisoft_upc = game_dir / "bin" / "upc_r1_loader.ubisoft.dll"
-    if orig_upc.is_file() and not ubisoft_upc.is_file():
-        shutil.copy2(orig_upc, ubisoft_upc)
-        if "bin/upc_r1_loader.ubisoft.dll" not in manifest["added"]:
-            manifest["added"].append("bin/upc_r1_loader.ubisoft.dll")
-
-    write_bgfc3_settings(game_dir)
 
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {
@@ -233,35 +216,14 @@ def restore_vanilla(game_dir: Path) -> dict[str, Any]:
     return {"restored": restored, "removed": removed, "status": "restored"}
 
 
-def write_bgfc3_settings(game_dir: Path) -> Path | None:
-    """Pre-populate %LOCALAPPDATA%\\bgFC3\\launcher.json with GameDirectory so bgFC3Launcher never crashes scanning Steam/registry."""
-    local_app = os.environ.get("LOCALAPPDATA")
-    if not local_app:
-        return None
-    bg_dir = Path(local_app) / "bgFC3"
-    bg_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = bg_dir / "launcher.json"
-    data: dict[str, Any] = {}
-    if cfg_path.is_file():
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            data = {}
-    data["GameDirectory"] = str(game_dir)
-    cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return cfg_path
-
-
 def write_coop_ini(
     game_dir: Path,
     *,
     is_host: bool = True,
     host_ip: str = "127.0.0.1",
     player_name: str = "Player",
-    redirect_fc3_main: bool = True,
-    skip_coop_loadout: bool = True,
     loopback: bool = False,
-    sync_port: int = 9010,
+    sync_port: int = 47353,
     max_players: int = 4,
 ) -> Path:
     """Write bin/fc3_coop.ini for our native dinput8.dll FC3CampaignCoop plugin."""
@@ -272,9 +234,7 @@ def write_coop_ini(
         f"PlayerName={player_name}\n"
         "DebugLog=1\n\n"
         "[CampaignCoop]\n"
-        "Enabled=1\n"
-        f"RedirectToFc3Main={1 if redirect_fc3_main else 0}\n"
-        f"SkipCoopLoadout={1 if skip_coop_loadout else 0}\n\n"
+        "Enabled=1\n\n"
         "[Network]\n"
         f"IsHost={1 if is_host else 0}\n"
         f"HostIP={host_ip or '127.0.0.1'}\n"
@@ -306,8 +266,7 @@ def run_gui(initial_game_dir: Path | None) -> int:
     root.resizable(False, False)
 
     game_var = tk.StringVar(value=str(initial_game_dir) if initial_game_dir else "")
-    dx11_var = tk.BooleanVar(value=True)
-    redirect_var = tk.BooleanVar(value=True)
+    dx11_var = tk.BooleanVar(value=False)
     loopback_var = tk.BooleanVar(value=False)
     role_var = tk.StringVar(value="host")
     host_ip_var = tk.StringVar(value="127.0.0.1")
@@ -345,9 +304,8 @@ def run_gui(initial_game_dir: Path | None) -> int:
     # Campaign Co-op Options (writes bin/fc3_coop.ini automatically)
     opts_frame = tk.Frame(root)
     opts_frame.pack(fill="x", padx=14, pady=(10, 2))
-    tk.Checkbutton(opts_frame, text="DirectX 11", variable=dx11_var).pack(side="left")
-    tk.Checkbutton(opts_frame, text="Campaign World (fc3_main)", variable=redirect_var).pack(side="left", padx=10)
-    tk.Checkbutton(opts_frame, text="2-Window Loopback Test", variable=loopback_var).pack(side="left")
+    tk.Checkbutton(opts_frame, text="DirectX 11 (uncheck for DX9)", variable=dx11_var).pack(side="left")
+    tk.Checkbutton(opts_frame, text="Local Loopback Test", variable=loopback_var).pack(side="left", padx=12)
 
     role_frame = tk.Frame(root)
     role_frame.pack(fill="x", padx=14, pady=(4, 2))
@@ -368,7 +326,6 @@ def run_gui(initial_game_dir: Path | None) -> int:
             is_host=(role_var.get() == "host"),
             host_ip=host_ip_var.get().strip() or "127.0.0.1",
             player_name=player_var.get().strip() or "Player",
-            redirect_fc3_main=redirect_var.get(),
             loopback=loopback_var.get(),
         )
 
@@ -412,27 +369,11 @@ def run_gui(initial_game_dir: Path | None) -> int:
         except Exception as exc:
             messagebox.showerror("Launch Failed", str(exc))
 
-    def do_bgfc3() -> None:
-        gd = _get_game_path()
-        if gd:
-            _sync_ini(gd)
-            write_bgfc3_settings(gd)
-        exe = find_bgfc3_launcher()
-        if not exe:
-            messagebox.showerror("bgFC3 Not Found", "bgFC3Launcher.exe was not found in this bundle.")
-            return
-        subprocess.Popen([str(exe)], cwd=str(exe.parent))
-        status_var.set(f"Wrote fc3_coop.ini ({role_var.get().upper()}) and opened bgFC3 Launcher.")
-
     btn_frame = tk.Frame(root)
     btn_frame.pack(fill="x", padx=14, pady=(10, 4))
-    tk.Button(btn_frame, text="1. Install / Update Mod", width=20, command=do_install).pack(side="left", padx=4)
-    tk.Button(btn_frame, text="2. bgFC3 LAN Host/Join", width=20, command=do_bgfc3).pack(side="left", padx=4)
+    tk.Button(btn_frame, text="1. Install / Update Mod", width=22, command=do_install).pack(side="left", padx=4)
+    tk.Button(btn_frame, text="2. Launch Far Cry 3", width=22, command=do_launch).pack(side="left", padx=4)
     tk.Button(btn_frame, text="Restore Vanilla", width=16, command=do_restore).pack(side="right", padx=4)
-
-    btn_frame2 = tk.Frame(root)
-    btn_frame2.pack(fill="x", padx=14, pady=(2, 8))
-    tk.Button(btn_frame2, text="Direct Launch Far Cry 3 (DX11/DX9)", width=34, command=do_launch).pack(side="left", padx=4)
 
     tk.Label(root, textvariable=status_var, anchor="w", fg="#1f6feb").pack(fill="x", padx=14, pady=(6, 10))
     root.mainloop()

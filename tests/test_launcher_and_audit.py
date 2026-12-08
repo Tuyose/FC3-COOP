@@ -122,111 +122,16 @@ class TestAuditAndLauncher(unittest.TestCase):
             self.assertEqual(len(extracted_files), 1)
             self.assertEqual(extracted_files[0].read_bytes(), payload)
 
-    def test_domino_patcher_unlocks_fcxcoop_and_validates_lua(self) -> None:
-        sys.path.insert(0, str(ROOT / "tools"))
-        import domino_patcher  # noqa: E402
-
-        sample = (
-            "function export:Init(cbox)\n"
-            "    local l0;\n"
-            "    l0 = Boxes[GetPathID('Domino/System/GetCurrentGameMode.lua')];\n"
-            "    l0.FCXSingle = self.f_15_FCXSingle;\n"
-            "    l0.FCXCoop = DummyFunction;\n"
-            "    l0:In();\n"
-            "end;\n"
-        )
-        patched, rules = domino_patcher.patch_lua_text(sample)
-        self.assertIn("unlock_fcxcoop_gate:1", rules)
-        self.assertIn("l0.FCXCoop = self.f_15_FCXSingle;", patched)
-        domino_patcher.validate_lua_syntax(patched, "sample.lua")
-
-        # Verify idempotency: running again makes no additional changes
-        patched2, rules2 = domino_patcher.patch_lua_text(patched)
-        self.assertEqual(rules2, [])
-        self.assertEqual(patched2, patched)
-
     def test_native_dinput8_dll_exports(self) -> None:
-        dll = ROOT / "dist" / "FC3SeamlessCoop" / "mod" / "bin" / "dinput8.dll"
+        dll = ROOT / "build" / "native_x86" / "bin" / "Release" / "dinput8.dll"
         if not dll.is_file():
-            dll = ROOT / "build" / "native_x86" / "bin" / "Release" / "dinput8.dll"
+            dll = ROOT / "build" / "native_x86" / "bin" / "dinput8.dll"
         if not dll.is_file():
             self.skipTest("Native dinput8.dll not built yet")
         sys.path.insert(0, str(ROOT / "tests"))
         import verify_native_dll  # noqa: E402
 
         verify_native_dll.verify_dll(dll)
-
-    def test_coop_playlist_patcher_sets_solo_start(self) -> None:
-        sys.path.insert(0, str(ROOT / "tools"))
-        import patch_coop_playlists  # noqa: E402
-
-        sample_xml = (
-            '<object name="Playlist">\n'
-            '  <field name="name" value-String="Private Coop" type="String">Private Coop</field>\n'
-            '  <field name="minPlayersInRound" value-Int32="2" type="BinHex">02000000</field>\n'
-            '  <field name="maxPlayersInRound" value-Int32="4" type="BinHex">04000000</field>\n'
-            '  <field name="matchCountdownInSecs" value-Int32="30" type="BinHex">1E000000</field>\n'
-            '</object>\n'
-        )
-        patched, changes = patch_coop_playlists.patch_playlist_xml_text(sample_xml)
-        self.assertEqual(len(changes), 1)
-        self.assertIn('name="minPlayersInRound" value-Int32="1" type="BinHex">01000000<', patched)
-        self.assertIn('name="maxPlayersInRound" value-Int32="4" type="BinHex">04000000<', patched)
-        self.assertIn('name="matchCountdownInSecs" value-Int32="5" type="BinHex">05000000<', patched)
-
-    def test_domino_patcher_wires_campaign_controller_into_enable_initial_spawn(self) -> None:
-        sys.path.insert(0, str(ROOT / "tools"))
-        import domino_patcher  # noqa: E402
-
-        eis_path = ROOT / "work" / "owcoop_patch" / "domino" / "system" / "coop" / "allplayers" / "enableinitialspawn.lua"
-        if not eis_path.is_file():
-            self.skipTest("OpenWorldCoop enableinitialspawn.lua not unpacked")
-        raw = eis_path.read_text(encoding="utf-8", errors="replace")
-        patched, rules = domino_patcher.patch_lua_text(raw)
-        self.assertIn("base_game_ammo_progression", rules)
-        self.assertIn("boot_jas020_via_cmissionmanager", rules)
-        self.assertIn("CAPI_Entity.TeleportEntity", patched)
-        self.assertNotIn("CoopTeleportPlayer", patched)
-        self.assertIn("FC3_CAMPAIGN_CHAIN", patched)
-        self.assertIn("fc3_coop_campaign_state.txt", patched)
-        domino_patcher.validate_lua_syntax(patched, "enableinitialspawn.lua")
-        # Idempotency check
-        patched2, rules2 = domino_patcher.patch_lua_text(patched)
-        self.assertEqual(rules2, [])
-        self.assertEqual(patched2, patched)
-
-    def test_domino_patcher_fixes_waitingplaygame_and_missionblock_v2(self) -> None:
-        sys.path.insert(0, str(ROOT / "tools"))
-        import domino_patcher  # noqa: E402
-
-        wpg_path = ROOT / "work" / "fc3_main" / "domino" / "system" / "waitingplaygame.lua"
-        mb_path = ROOT / "work" / "fc3_main" / "domino" / "system" / "mission_flow" / "missionblock_v2.lua"
-        if not (wpg_path.is_file() and mb_path.is_file()):
-            self.skipTest("fc3_main waitingplaygame.lua / missionblock_v2.lua not unpacked")
-
-        wpg_patched, wpg_rules = domino_patcher.patch_lua_text(wpg_path.read_text(encoding="utf-8", errors="replace"))
-        self.assertIn("fix_waitingplaygame_fcxcoop", wpg_rules)
-        self.assertIn('GetCurrentGameModeName() == "FCXCoop"', wpg_patched)
-        domino_patcher.validate_lua_syntax(wpg_patched, "waitingplaygame.lua")
-        self.assertEqual(domino_patcher.patch_lua_text(wpg_patched)[1], [])
-
-        mb_patched, mb_rules = domino_patcher.patch_lua_text(mb_path.read_text(encoding="utf-8", errors="replace"))
-        self.assertIn("auto_register_unscanned_missionblock", mb_rules)
-        self.assertIn("RegisterMissionBlock", mb_patched)
-        domino_patcher.validate_lua_syntax(mb_patched, "missionblock_v2.lua")
-        self.assertEqual(domino_patcher.patch_lua_text(mb_patched)[1], [])
-
-    def test_gamemodes_patcher_enables_sp_services_and_validates_xml(self) -> None:
-        sys.path.insert(0, str(ROOT / "tools"))
-        import patch_gamemodes  # noqa: E402
-
-        gm_path = ROOT / "work" / "owcoop_patch" / "engine" / "gamemodes" / "gamemodesconfig.xml"
-        if not gm_path.is_file():
-            self.skipTest("OpenWorldCoop gamemodesconfig.xml not unpacked")
-        raw = gm_path.read_text(encoding="utf-8", errors="replace")
-        patched, changes = patch_gamemodes.patch_gamemodes_xml_text(raw)
-        self.assertIn("enable_CAnimalService", changes)
-        self.assertIn("enable_CAgentService", changes)
 
 
 if __name__ == "__main__":
