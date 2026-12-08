@@ -1,0 +1,50 @@
+name: Build & Publish FC3_Campaign_Coop.exe
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Configure & Build 32-bit dinput8.dll
+        shell: pwsh
+        run: |
+          cmake -S native/fc3_campaign_coop -B build/native_x86 -G "Visual Studio 17 2022" -A Win32
+          cmake --build build/native_x86 --config Release
+
+      - name: Run Native C++ & Python Tests
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pefile pyinstaller
+          .\build\native_x86\bin\Release\fc3_net_test.exe
+          python tests/verify_native_dll.py build/native_x86/bin/Release/dinput8.dll
+          python -m unittest tests/test_updater.py tests/test_bridge.py -v
+
+      - name: Package Single-File FC3_Campaign_Coop.exe
+        shell: pwsh
+        run: |
+          python tools/build_exe.py
+
+      - name: Publish GitHub Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/FC3_Campaign_Coop.exe
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

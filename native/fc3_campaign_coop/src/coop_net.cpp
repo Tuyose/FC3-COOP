@@ -26,6 +26,7 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
         log_msg("[CoopNet] socket() failed: %d", WSAGetLastError());
+        WSACleanup();
         return false;
     }
 
@@ -48,6 +49,7 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
     if (bind(s, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR) {
         log_msg("[CoopNet] bind() failed on UDP port %u: %d", req_port, WSAGetLastError());
         closesocket(s);
+        WSACleanup();
         return false;
     }
 
@@ -74,6 +76,11 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         std::lock_guard<std::mutex> lock(mtx_);
         std::memset(peers_, 0, sizeof(peers_));
         std::memset(player_states_, 0, sizeof(player_states_));
+        cutscene_vote_mask_ = 0;
+        cutscene_vote_seq_id_ = 0;
+        cutscene_skip_pending_ = false;
+        cutscene_skip_voters_ = 0;
+        cutscene_skip_required_ = 0;
         for (size_t i = 0; i < MAX_COOP_PLAYERS; ++i) {
             peers_[i].slot = static_cast<uint8_t>(i);
             peers_[i].archetype_id = static_cast<uint8_t>(i);
@@ -258,6 +265,112 @@ void CoopNet::broadcast_world_progress(const WorldProgressPayload& wp) {
     send_to_all(PacketType::WorldProgress, &wp, sizeof(wp));
 }
 
+namespace {
+uint8_t popcount_u8(uint8_t v) {
+    uint8_t c = 0;
+    while (v) {
+        c += (v & 1u);
+        v >>= 1;
+    }
+    return c;
+}
+} // namespace
+
+uint8_t CoopNet::connected_real_mask_locked() const {
+    uint8_t mask = 0;
+    if (cfg_.is_host) {
+        mask |= 1u; // Host slot 0 is always connected
+        for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
+            if (peers_[i].active && peers_[i].addr_ipv4 != 0) {
+                mask |= static_cast<uint8_t>(1u << i);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < MAX_COOP_PLAYERS; ++i) {
+            if (peers_[i].active) {
+                mask |= static_cast<uint8_t>(1u << i);
+            }
+        }
+    }
+    return mask;
+}
+
+bool CoopNet::evaluate_cutscene_consensus_locked(uint32_t seq_id, CutsceneSkipExecPayload& out_exec) {
+    const uint8_t req_mask = connected_real_mask_locked();
+    const uint8_t valid_votes = static_cast<uint8_t>(cutscene_vote_mask_ & req_mask);
+    const uint8_t voted_n = popcount_u8(valid_votes);
+    const uint8_t req_n = popcount_u8(req_mask);
+    if (req_n > 0 && valid_votes == req_mask) {
+        cutscene_vote_mask_ = 0;
+        cutscene_skip_pending_ = true;
+        cutscene_skip_voters_ = voted_n;
+        cutscene_skip_required_ = req_n;
+        out_exec.cutscene_seq_id = seq_id;
+        out_exec.voters = voted_n;
+        out_exec.required = req_n;
+        return true;
+    }
+    return false;
+}
+
+void CoopNet::cast_cutscene_skip_vote(uint32_t cutscene_seq_id) {
+    if (!running_.load()) return;
+    if (cfg_.is_host) {
+        bool consensus = false;
+        CutsceneSkipExecPayload exec{};
+        uint8_t voted = 0, required = 0;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (cutscene_seq_id != 0 && cutscene_seq_id != cutscene_vote_seq_id_) {
+                cutscene_vote_seq_id_ = cutscene_seq_id;
+                cutscene_vote_mask_ = 0;
+            }
+            cutscene_vote_mask_ |= 1u; // Host slot 0 voted
+            const uint8_t req_mask = connected_real_mask_locked();
+            voted = popcount_u8(static_cast<uint8_t>(cutscene_vote_mask_ & req_mask));
+            required = popcount_u8(req_mask);
+            consensus = evaluate_cutscene_consensus_locked(cutscene_vote_seq_id_, exec);
+        }
+        if (consensus) {
+            log_msg("[CoopNet] Cutscene skip consensus reached (%u/%u players voted) -> broadcasting skip!",
+                    exec.voters, exec.required);
+            send_to_all(PacketType::CutsceneSkipExec, &exec, sizeof(exec));
+        } else {
+            log_msg("[CoopNet] Cutscene skip vote recorded (%u/%u voted; waiting for other players).",
+                    voted, required);
+        }
+    } else {
+        if (!welcome_ok_.load()) return;
+        CutsceneVotePayload vp{};
+        vp.slot = local_slot_.load();
+        vp.cutscene_seq_id = cutscene_seq_id;
+        vp.voted = 1;
+        send_to_all(PacketType::CutsceneVote, &vp, sizeof(vp));
+        log_msg("[CoopNet] Sent cutscene skip vote to Host (slot=%u).", vp.slot);
+    }
+}
+
+void CoopNet::reset_cutscene_votes() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    cutscene_vote_mask_ = 0;
+}
+
+bool CoopNet::consume_cutscene_skip_exec(uint8_t* out_voters, uint8_t* out_required) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!cutscene_skip_pending_) return false;
+    cutscene_skip_pending_ = false;
+    if (out_voters) *out_voters = cutscene_skip_voters_;
+    if (out_required) *out_required = cutscene_skip_required_;
+    return true;
+}
+
+void CoopNet::get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    const uint8_t req_mask = connected_real_mask_locked();
+    out_voted = popcount_u8(static_cast<uint8_t>(cutscene_vote_mask_ & req_mask));
+    out_required = popcount_u8(req_mask);
+}
+
 void CoopNet::send_custom_version_hello(uint16_t fake_proto_ver) {
     HelloPayload hp{};
     hp.client_proto_ver = fake_proto_ver;
@@ -402,6 +515,36 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             }
             // Host-authoritative relay: forward Guest `sender_slot`'s transform to all other active guests!
             relay_from_slot(static_cast<uint8_t>(sender_slot), PacketType::PlayerTransform, &tf, sizeof(tf));
+        } else if (ptype == PacketType::CutsceneVote && hdr.payload_len >= sizeof(CutsceneVotePayload)) {
+            CutsceneVotePayload vp{};
+            std::memcpy(&vp, payload, sizeof(vp));
+            bool consensus = false;
+            CutsceneSkipExecPayload exec{};
+            uint8_t voted = 0, required = 0;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (vp.cutscene_seq_id != 0 && vp.cutscene_seq_id != cutscene_vote_seq_id_) {
+                    cutscene_vote_seq_id_ = vp.cutscene_seq_id;
+                    cutscene_vote_mask_ = 0;
+                }
+                if (vp.voted) {
+                    cutscene_vote_mask_ |= static_cast<uint8_t>(1u << sender_slot);
+                } else {
+                    cutscene_vote_mask_ &= static_cast<uint8_t>(~(1u << sender_slot));
+                }
+                const uint8_t req_mask = connected_real_mask_locked();
+                voted = popcount_u8(static_cast<uint8_t>(cutscene_vote_mask_ & req_mask));
+                required = popcount_u8(req_mask);
+                consensus = evaluate_cutscene_consensus_locked(cutscene_vote_seq_id_, exec);
+            }
+            if (consensus) {
+                log_msg("[CoopNet] Cutscene skip consensus reached (%u/%u players voted) -> broadcasting skip!",
+                        exec.voters, exec.required);
+                send_to_all(PacketType::CutsceneSkipExec, &exec, sizeof(exec));
+            } else {
+                log_msg("[CoopNet] Slot %d voted to skip cutscene (%u/%u voted; waiting for other players).",
+                        sender_slot, voted, required);
+            }
         }
         hdr.sender_slot = static_cast<uint8_t>(sender_slot);
     } else {
@@ -468,6 +611,17 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                 player_states_[tf.slot].last_update_ms = now;
                 player_states_[tf.slot].transform = tf;
             }
+        } else if (ptype == PacketType::CutsceneSkipExec && hdr.payload_len >= sizeof(CutsceneSkipExecPayload)) {
+            CutsceneSkipExecPayload exec{};
+            std::memcpy(&exec, payload, sizeof(exec));
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                cutscene_skip_pending_ = true;
+                cutscene_skip_voters_ = exec.voters;
+                cutscene_skip_required_ = exec.required;
+            }
+            log_msg("[CoopNet] Received consensus CutsceneSkipExec (%u/%u players voted).",
+                    exec.voters, exec.required);
         }
     }
 
@@ -492,6 +646,7 @@ void CoopNet::check_timeouts(uint64_t now) {
                 peers_[i].addr_ipv4 = 0;
                 peers_[i].port = 0;
                 player_states_[i].active = false;
+                cutscene_vote_mask_ &= static_cast<uint8_t>(~(1u << i));
                 changed = true;
             }
         }

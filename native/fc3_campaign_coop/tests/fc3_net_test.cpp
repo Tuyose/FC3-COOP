@@ -261,6 +261,81 @@ void test_version_mismatch_and_loopback() {
     std::printf("[PASS] Protocol version mismatch handshake rejection verified\n");
 }
 
+void test_cutscene_consensus_vote() {
+    constexpr uint16_t kTestPort3 = 47955;
+
+    fc3coop::Config host_cfg;
+    host_cfg.is_host = true;
+    host_cfg.host_ip = "127.0.0.1";
+    host_cfg.sync_port = kTestPort3;
+    host_cfg.max_players = 4;
+    host_cfg.player_name = "HostJason";
+
+    fc3coop::CoopNet host;
+    CHECK(host.start(host_cfg));
+
+    // --- Part A: 2-player consensus (1/2 must NOT skip; 2/2 MUST skip both) ---
+    fc3coop::Config g1_cfg = host_cfg;
+    g1_cfg.is_host = false;
+    g1_cfg.player_name = "GuestGrant";
+    fc3coop::CoopNet guest1;
+    CHECK(guest1.start(g1_cfg));
+
+    CHECK(wait_until([&]() {
+        return host.connected_peer_count() == 2 && guest1.is_connected();
+    }));
+
+    // Only Host presses F8 -> 1/2 voted, MUST NOT trigger skip!
+    host.cast_cutscene_skip_vote(101);
+    Sleep(150);
+    CHECK(!host.consume_cutscene_skip_exec());
+    CHECK(!guest1.consume_cutscene_skip_exec());
+    uint8_t voted = 0, req = 0;
+    host.get_cutscene_vote_status(voted, req);
+    CHECK(voted == 1 && req == 2);
+
+    // Now Guest 1 also presses F8 -> 2/2 voted, MUST trigger skip on both Host and Guest 1!
+    guest1.cast_cutscene_skip_vote(101);
+    uint8_t hv = 0, hr = 0, gv = 0, gr = 0;
+    CHECK(wait_until([&]() { return host.consume_cutscene_skip_exec(&hv, &hr); }));
+    CHECK(wait_until([&]() { return guest1.consume_cutscene_skip_exec(&gv, &gr); }));
+    CHECK(hv == 2 && hr == 2 && gv == 2 && gr == 2);
+    std::printf("[PASS] 2-player cutscene consensus vote (1/2 blocked, 2/2 triggered both)\n");
+
+    // --- Part B: 4-player consensus (3/4 must NOT skip; 4/4 MUST skip all 4) ---
+    fc3coop::CoopNet guest2, guest3;
+    fc3coop::Config g2_cfg = g1_cfg; g2_cfg.player_name = "GuestOlivier";
+    fc3coop::Config g3_cfg = g1_cfg; g3_cfg.player_name = "GuestRiley";
+    CHECK(guest2.start(g2_cfg));
+    CHECK(guest3.start(g3_cfg));
+
+    CHECK(wait_until([&]() {
+        return host.connected_peer_count() == 4 && guest2.is_connected() && guest3.is_connected();
+    }));
+
+    host.cast_cutscene_skip_vote(202);
+    guest1.cast_cutscene_skip_vote(202);
+    guest2.cast_cutscene_skip_vote(202);
+    Sleep(200);
+    CHECK(!host.consume_cutscene_skip_exec());
+    CHECK(!guest1.consume_cutscene_skip_exec());
+    CHECK(!guest2.consume_cutscene_skip_exec());
+    CHECK(!guest3.consume_cutscene_skip_exec());
+
+    guest3.cast_cutscene_skip_vote(202);
+    CHECK(wait_until([&]() { return host.consume_cutscene_skip_exec(&hv, &hr); }));
+    CHECK(wait_until([&]() { return guest1.consume_cutscene_skip_exec(); }));
+    CHECK(wait_until([&]() { return guest2.consume_cutscene_skip_exec(); }));
+    CHECK(wait_until([&]() { return guest3.consume_cutscene_skip_exec(); }));
+    CHECK(hv == 4 && hr == 4);
+    std::printf("[PASS] 4-player cutscene consensus vote (3/4 blocked, 4/4 triggered all 4)\n");
+
+    guest3.stop();
+    guest2.stop();
+    guest1.stop();
+    host.stop();
+}
+
 } // namespace
 
 int main() {
@@ -268,6 +343,7 @@ int main() {
     test_entity_id_mapper();
     test_four_player_handshake_and_relay();
     test_version_mismatch_and_loopback();
+    test_cutscene_consensus_vote();
     std::printf("=== ALL NATIVE TESTS PASSED ===\n");
     return 0;
 }

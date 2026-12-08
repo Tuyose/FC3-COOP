@@ -5,6 +5,7 @@
 #include <share.h>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 
 namespace fc3coop {
@@ -62,6 +63,27 @@ Config load_config(const std::wstring& dll_dir) {
 
     cfg.host_ip = read_ini_str(ini.c_str(), L"Network", L"HostIP", "127.0.0.1");
     cfg.player_name = read_ini_str(ini.c_str(), L"General", L"PlayerName", "Player");
+    cfg.cutscene_skip_key = read_ini_str(ini.c_str(), L"CampaignCoop", L"CutsceneSkipKey", "F8");
+
+    // Parse CutsceneSkipKey name (F1..F12, BACKSPACE, single A-Z/0-9) into Windows VK code
+    std::string k = cfg.cutscene_skip_key;
+    for (char& ch : k) {
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    if (k.size() >= 2 && k[0] == 'F') {
+        int fn = std::atoi(k.c_str() + 1);
+        if (fn >= 1 && fn <= 12) {
+            cfg.cutscene_skip_vk = static_cast<uint16_t>(VK_F1 + (fn - 1));
+        }
+    } else if (k == "BACKSPACE" || k == "BACK") {
+        cfg.cutscene_skip_vk = VK_BACK;
+    } else if (k == "INSERT" || k == "INS") {
+        cfg.cutscene_skip_vk = VK_INSERT;
+    } else if (k == "DELETE" || k == "DEL") {
+        cfg.cutscene_skip_vk = VK_DELETE;
+    } else if (k.size() == 1 && ((k[0] >= 'A' && k[0] <= 'Z') || (k[0] >= '0' && k[0] <= '9'))) {
+        cfg.cutscene_skip_vk = static_cast<uint16_t>(static_cast<unsigned char>(k[0]));
+    }
     return cfg;
 }
 

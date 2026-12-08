@@ -16,10 +16,43 @@ import sys
 import zipfile
 from pathlib import Path
 
-import puppet_proof
+try:
+    import puppet_proof
+except ImportError:
+    puppet_proof = None  # optional for native-only .exe installs
 
 HERE = Path(__file__).resolve().parent
-CONFIG = HERE / "config.json"
+
+
+def resource_path(rel: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", HERE))
+    p = base / rel
+    if p.exists():
+        return p
+    return HERE / rel
+
+
+def find_native_dll() -> Path | None:
+    candidates = (
+        resource_path("dinput8.dll"),
+        HERE / "dinput8.dll",
+        HERE.parent / "build/native_x86/bin/Release/dinput8.dll",
+    )
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def _default_config_path() -> Path:
+    if getattr(sys, "frozen", False):
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "FC3CampaignCoop"
+        root.mkdir(parents=True, exist_ok=True)
+        return root / "gui_config.json"
+    return HERE / "config.json"
+
+
+CONFIG = _default_config_path()
 BACKUP = "_fc3_coop_backup"
 SAVE_BACKUPS = "_fc3_save_backups"
 # dat before fat: puppet_proof takes the backup as source once its patch.fat exists
@@ -48,6 +81,7 @@ def load_config() -> dict:
 
 
 def save_config(**values) -> None:
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
     CONFIG.write_text(json.dumps({**load_config(), **values}, indent=2), encoding="utf-8")
 
 
@@ -97,7 +131,15 @@ def enable_pe_laa_bytes(raw: bytes) -> tuple[bytes, bool]:
     return bytes(buf), True
 
 
-def write_coop_ini(game: Path, *, is_host: bool, host_ip: str, player_name: str, port: int = DEFAULT_PORT) -> None:
+def write_coop_ini(
+    game: Path,
+    *,
+    is_host: bool,
+    host_ip: str,
+    player_name: str,
+    port: int = DEFAULT_PORT,
+    cutscene_skip_key: str = "F8",
+) -> None:
     ini = game / COOP_INI_REL
     content = (
         "[General]\n"
@@ -105,7 +147,8 @@ def write_coop_ini(game: Path, *, is_host: bool, host_ip: str, player_name: str,
         "DebugLog=1\n\n"
         "[CampaignCoop]\n"
         "Enabled=1\n"
-        "TetherRadiusMeters=110\n\n"
+        "TetherRadiusMeters=110\n"
+        f"CutsceneSkipKey={cutscene_skip_key or 'F8'}\n\n"
         "[Network]\n"
         f"IsHost={1 if is_host else 0}\n"
         f"HostIP={host_ip or '127.0.0.1'}\n"
@@ -228,7 +271,7 @@ def build(game: Path, original_fat: Path, work: Path, built: Path, tools: Path =
     puppet_proof.main(game=game, work=work, dist=built, tools=tools)
 
 
-def setup(game: Path) -> None:
+def setup(game: Path, *, patch_archives: bool = False) -> None:
     check_game_dir(game)
     check_game_closed()
     # Clean leftover legacy text files
@@ -239,40 +282,45 @@ def setup(game: Path) -> None:
     before = json.dumps(manifest, sort_keys=True)
     check_backups(game, manifest)
     check_live(game, manifest)
-    have = [rel in manifest["backed_up"] for rel in FILES]
-    if any(have) and not all(have):
-        sys.exit(f"The backup in {game / BACKUP} is incomplete. Nothing was changed.")
 
     save_bkp = backup_saves(game)
     if save_bkp:
         print(f"Backed up save files to {save_bkp}")
 
-    original = (game / BACKUP / "files" if all(have) else game) / "data_win32/patch.fat"
-    if sha256(original) != KNOWN_FAT:
-        print("WARNING: your patch.fat differs from the tested version. Continuing; use Restore.bat if the game breaks.")
+    native_dll_src = find_native_dll()
+    if native_dll_src is None:
+        sys.exit("Bundled 32-bit dinput8.dll not found. Rebuild or redownload FC3_Campaign_Coop.exe.")
 
-    native_dll_src = HERE / "dinput8.dll"
     work, built = HERE / "work", HERE / "built"
-    work.mkdir(exist_ok=True)
-    try:
-        try:
-            build(game, original, work, built)
-        except subprocess.CalledProcessError as error:
-            if error.returncode & 0xFFFFFFFF in DOTNET_MISSING:
-                sys.exit("Install the .NET 9 Runtime (x64) and run Setup.bat again. Nothing was changed.")
-            sys.exit(f"The archive tool failed (code {error.returncode}, see above). Check free disk space "
-                     "(about 2 GB). The game was not changed.")
-        except AssertionError as error:
-            sys.exit(f"Cannot patch this game: {error}\nVerify the game files in your store client. Nothing was changed.")
+    if patch_archives:
+        have = [rel in manifest["backed_up"] for rel in FILES]
+        if any(have) and not all(have):
+            sys.exit(f"The backup in {game / BACKUP} is incomplete. Nothing was changed.")
+        original = (game / BACKUP / "files" if all(have) else game) / "data_win32/patch.fat"
+        if sha256(original) != KNOWN_FAT:
+            print("WARNING: your patch.fat differs from the tested version. Continuing; use Restore if the game breaks.")
+        work.mkdir(exist_ok=True)
 
-        # 1. Back up original archives
-        for rel in FILES:
-            if rel not in manifest["backed_up"]:
-                copy = game / BACKUP / "files" / rel
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                replace_file(game / rel, copy)
-                manifest["backed_up"][rel] = {"sha256": sha256(copy), "size": copy.stat().st_size}
-            record_installed_hash(manifest, rel, sha256(built / rel))
+    try:
+        if patch_archives:
+            try:
+                build(game, original, work, built)
+            except subprocess.CalledProcessError as error:
+                if error.returncode & 0xFFFFFFFF in DOTNET_MISSING:
+                    sys.exit("Install the .NET 9 Runtime (x64) and try again. Nothing was changed.")
+                sys.exit(f"The archive tool failed (code {error.returncode}, see above). Check free disk space "
+                         "(about 2 GB). The game was not changed.")
+            except AssertionError as error:
+                sys.exit(f"Cannot patch this game: {error}\nVerify the game files in your store client. Nothing was changed.")
+
+            # 1. Back up original archives
+            for rel in FILES:
+                if rel not in manifest["backed_up"]:
+                    copy = game / BACKUP / "files" / rel
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    replace_file(game / rel, copy)
+                    manifest["backed_up"][rel] = {"sha256": sha256(copy), "size": copy.stat().st_size}
+                record_installed_hash(manifest, rel, sha256(built / rel))
 
         # 2. Prepare 4 GB (LARGE_ADDRESS_AWARE) backups & hashes for game executables
         pending_exe_writes: list[tuple[Path, bytes]] = []
@@ -300,44 +348,45 @@ def setup(game: Path) -> None:
                 pending_exe_writes.append((exe_path, patched))
 
         # 3. Prepare native dinput8.dll & fc3_coop.ini tracking in manifest before writing
-        if native_dll_src.is_file():
-            dll_dst = game / NATIVE_DLL_REL
-            if NATIVE_DLL_REL not in manifest["backed_up"] and NATIVE_DLL_REL not in manifest["added"]:
-                if dll_dst.is_file() and sha256(dll_dst) != sha256(native_dll_src):
-                    copy = game / BACKUP / "files" / NATIVE_DLL_REL
-                    copy.parent.mkdir(parents=True, exist_ok=True)
-                    replace_file(dll_dst, copy)
-                    manifest["backed_up"][NATIVE_DLL_REL] = {"sha256": sha256(copy), "size": copy.stat().st_size}
-                else:
-                    manifest["added"].append(NATIVE_DLL_REL)
-            if NATIVE_DLL_REL in manifest["backed_up"]:
-                record_installed_hash(manifest, NATIVE_DLL_REL, sha256(native_dll_src))
+        dll_dst = game / NATIVE_DLL_REL
+        if NATIVE_DLL_REL not in manifest["backed_up"] and NATIVE_DLL_REL not in manifest["added"]:
+            if dll_dst.is_file() and sha256(dll_dst) != sha256(native_dll_src):
+                copy = game / BACKUP / "files" / NATIVE_DLL_REL
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                replace_file(dll_dst, copy)
+                manifest["backed_up"][NATIVE_DLL_REL] = {"sha256": sha256(copy), "size": copy.stat().st_size}
+            else:
+                manifest["added"].append(NATIVE_DLL_REL)
+        if NATIVE_DLL_REL in manifest["backed_up"]:
+            record_installed_hash(manifest, NATIVE_DLL_REL, sha256(native_dll_src))
 
-            if COOP_INI_REL not in manifest["added"] and COOP_INI_REL not in manifest["backed_up"]:
-                manifest["added"].append(COOP_INI_REL)
+        if COOP_INI_REL not in manifest["added"] and COOP_INI_REL not in manifest["backed_up"]:
+            manifest["added"].append(COOP_INI_REL)
 
         if json.dumps(manifest, sort_keys=True) != before:
             save_manifest(game, manifest)
         save_config(game_dir=str(game))
 
         # 4. Commit all file writes atomically
-        for rel in FILES:
-            replace_file(built / rel, game / rel)
+        if patch_archives:
+            for rel in FILES:
+                replace_file(built / rel, game / rel)
         for exe_path, patched_bytes in pending_exe_writes:
             write_bytes_atomic(patched_bytes, exe_path)
-        if native_dll_src.is_file():
-            replace_file(native_dll_src, game / NATIVE_DLL_REL)
-            cfg = load_config()
-            write_coop_ini(
-                game,
-                is_host=(cfg.get("role", "join") == "host"),
-                host_ip=cfg.get("host_ip", cfg.get("friend_ip", "127.0.0.1")),
-                player_name=cfg.get("player_name", os.environ.get("USERNAME", "Player")),
-            )
+        replace_file(native_dll_src, game / NATIVE_DLL_REL)
+        cfg = load_config()
+        write_coop_ini(
+            game,
+            is_host=(cfg.get("role", "join") == "host"),
+            host_ip=cfg.get("host_ip", cfg.get("friend_ip", "127.0.0.1")),
+            player_name=cfg.get("player_name", os.environ.get("USERNAME", "Player")),
+            cutscene_skip_key=cfg.get("cutscene_skip_key", "F8"),
+        )
     finally:
-        shutil.rmtree(work, ignore_errors=True)
-        shutil.rmtree(built, ignore_errors=True)
-    print("Installed (mod archive + 4 GB patch + native co-op DLL). Run Play.bat to configure IP and launch Far Cry 3.")
+        if patch_archives:
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(built, ignore_errors=True)
+    print("Installed (4 GB patch + native 4-player co-op DLL + consensus cutscene skip). Vanilla archives preserved.")
 
 
 def restore(game: Path) -> None:
@@ -399,15 +448,32 @@ def play(game: Path) -> None:
     launch_game(game, name, is_host, host_ip)
 
 
-def launch_game(game: Path, name: str, is_host: bool, host_ip: str) -> None:
+def launch_game(
+    game: Path,
+    name: str,
+    is_host: bool,
+    host_ip: str,
+    cutscene_skip_key: str = "F8",
+) -> None:
     """Write fc3_coop.ini and start the game (used by Play.bat and the GUI)."""
     check_game_dir(game)
     check_game_closed()
     if is_host:
         host_ip = "127.0.0.1"
-    save_config(player_name=name, role="host" if is_host else "join", host_ip=host_ip)
-    write_coop_ini(game, is_host=is_host, host_ip=host_ip, player_name=name)
-    print(f"Configured bin\\fc3_coop.ini ({'HOST' if is_host else 'GUEST -> ' + host_ip}, UDP {DEFAULT_PORT}).")
+    save_config(
+        player_name=name,
+        role="host" if is_host else "join",
+        host_ip=host_ip,
+        cutscene_skip_key=cutscene_skip_key or "F8",
+    )
+    write_coop_ini(
+        game,
+        is_host=is_host,
+        host_ip=host_ip,
+        player_name=name,
+        cutscene_skip_key=cutscene_skip_key or "F8",
+    )
+    print(f"Configured bin\\fc3_coop.ini ({'HOST' if is_host else 'GUEST -> ' + host_ip}, UDP {DEFAULT_PORT}, Skip={cutscene_skip_key}).")
 
     exe = game / "bin/farcry3.exe"
     if not exe.is_file():
@@ -416,7 +482,7 @@ def launch_game(game: Path, name: str, is_host: bool, host_ip: str) -> None:
         sys.exit(f"Game executable not found in {game / 'bin'}")
 
     print(f"Launching {exe.name} - no external helper window needs to stay open!")
-    print("In-game hotkeys: F9 (Guest: teleport to Host), F10 (write status to bin\\fc3_coop.log).")
+    print(f"In-game hotkeys: F7=QuickSave, {cutscene_skip_key}=Vote Skip Cutscene (all players), F9=Teleport to Host, F10=Status.")
     subprocess.Popen([str(exe)], cwd=str(exe.parent))
 
 

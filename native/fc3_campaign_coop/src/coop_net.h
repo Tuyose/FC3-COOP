@@ -31,6 +31,8 @@ enum class PacketType : uint8_t {
     TetherPos = 9,
     Heartbeat = 10,
     EntitySpawn = 11,
+    CutsceneVote = 12,
+    CutsceneSkipExec = 13,
 };
 
 enum class WelcomeStatus : uint8_t {
@@ -123,6 +125,18 @@ struct WorldProgressPayload {
     uint8_t kind; // 1 = Outpost, 2 = RadioTower, 3 = Relic/Collectible
     uint32_t item_hash;
     uint8_t value;
+};
+
+struct CutsceneVotePayload {
+    uint8_t slot;
+    uint32_t cutscene_seq_id;
+    uint8_t voted; // 1 = voted to skip, 0 = cleared
+};
+
+struct CutsceneSkipExecPayload {
+    uint32_t cutscene_seq_id;
+    uint8_t voters;
+    uint8_t required;
 };
 #pragma pack(pop)
 
@@ -218,6 +232,12 @@ public:
     void broadcast_mission(const MissionStatePayload& ms);
     void broadcast_world_progress(const WorldProgressPayload& wp);
 
+    // Stage 2: All-players consensus cutscene skip (keybind-only, never auto-skips)
+    void cast_cutscene_skip_vote(uint32_t cutscene_seq_id = 0);
+    void reset_cutscene_votes();
+    bool consume_cutscene_skip_exec(uint8_t* out_voters = nullptr, uint8_t* out_required = nullptr);
+    void get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required) const;
+
     // Test helper: send an arbitrary raw packet header+payload (e.g. to test version mismatch handling)
     void send_custom_version_hello(uint16_t fake_proto_ver);
 
@@ -238,6 +258,8 @@ private:
     void send_raw(uint32_t ip, uint16_t port, PacketType type, const void* payload, size_t len);
     void send_to_all(PacketType type, const void* payload, size_t len);
     void relay_from_slot(uint8_t origin_slot, PacketType type, const void* payload, size_t len);
+    uint8_t connected_real_mask_locked() const;
+    bool evaluate_cutscene_consensus_locked(uint32_t seq_id, CutsceneSkipExecPayload& out_exec);
 
     Config cfg_{};
     uintptr_t sock_ = ~static_cast<uintptr_t>(0);
@@ -257,6 +279,12 @@ private:
     RemotePlayerState player_states_[MAX_COOP_PLAYERS]{};
     EntityIdMapper entity_ids_;
     PacketCallback callback_;
+
+    uint8_t cutscene_vote_mask_ = 0;
+    uint32_t cutscene_vote_seq_id_ = 0;
+    bool cutscene_skip_pending_ = false;
+    uint8_t cutscene_skip_voters_ = 0;
+    uint8_t cutscene_skip_required_ = 0;
 };
 
 } // namespace fc3coop

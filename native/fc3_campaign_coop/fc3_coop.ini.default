@@ -5,6 +5,7 @@ DebugLog=1
 [CampaignCoop]
 Enabled=1
 TetherRadiusMeters=110
+CutsceneSkipKey=F8
 
 [Network]
 IsHost=1

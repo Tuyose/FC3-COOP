@@ -24,7 +24,8 @@ void Director::start(const Config& cfg, CoopNet* net) {
 
     running_.store(true);
     thread_ = std::thread(&Director::hotkey_loop, this);
-    log_msg("[Director] Started (Host-is-Jason cutscene sync & F9/F10 hotkeys active).");
+    log_msg("[Director] Started (F7=QuickSave, %s=Consensus Cutscene Skip, F9=Teleport-to-Host, F10=Status).",
+            cfg_.cutscene_skip_key.c_str());
 }
 
 void Director::stop() {
@@ -176,7 +177,8 @@ void Director::load_personal_profile() {
 }
 
 void Director::hotkey_loop() {
-    bool f8_prev = false;
+    bool f7_prev = false;
+    bool skip_prev = false;
     bool f9_prev = false;
     bool f10_prev = false;
     uint64_t last_autosave_ms = GetTickCount64();
@@ -188,13 +190,19 @@ void Director::hotkey_loop() {
             save_personal_profile();
         }
 
-        bool f8_now = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        bool f9_now = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-        bool f10_now = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        const bool f7_now = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        const bool skip_now = cfg_.cutscene_skip_vk != 0 &&
+                              ((GetAsyncKeyState(static_cast<int>(cfg_.cutscene_skip_vk)) & 0x8000) != 0);
+        const bool f9_now = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        const bool f10_now = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
 
-        if (f8_now && !f8_prev) {
+        if (f7_now && !f7_prev) {
             save_personal_profile();
-            log_msg("[Director] F8 Quick-Saved campaign_save.json & personal profile.");
+            log_msg("[Director] F7 Quick-Saved campaign_save.json & personal profile.");
+        }
+
+        if (skip_now && !skip_prev && net_) {
+            net_->cast_cutscene_skip_vote(0);
         }
 
         if (f9_now && !f9_prev) {
@@ -211,14 +219,18 @@ void Director::hotkey_loop() {
         }
 
         if (f10_now && !f10_prev) {
-            log_msg("[Director] F10 Status: role=%s slot=%u peers=%zu in_cutscene=%d",
+            uint8_t voted = 0, req = 0;
+            if (net_) net_->get_cutscene_vote_status(voted, req);
+            log_msg("[Director] F10 Status: role=%s slot=%u peers=%zu in_cutscene=%d skip_votes=%u/%u",
                     cfg_.is_host ? "HOST" : "CLIENT",
                     net_ ? net_->local_slot() : 0,
                     net_ ? net_->connected_peer_count() : 0,
-                    in_cutscene_.load() ? 1 : 0);
+                    in_cutscene_.load() ? 1 : 0,
+                    voted, req);
         }
 
-        f8_prev = f8_now;
+        f7_prev = f7_now;
+        skip_prev = skip_now;
         f9_prev = f9_now;
         f10_prev = f10_now;
         Sleep(50);

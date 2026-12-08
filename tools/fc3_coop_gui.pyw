@@ -1,24 +1,34 @@
-"""Far Cry 3 Campaign Co-op - GUI.
+"""Far Cry 3 Campaign Co-op - All-in-One GUI (with GitHub Releases Auto-Updater).
 
-One window for everything: pick the game folder, install/update (saves backup + 4 GB fix + co-op DLL),
-choose Host or Join, launch the game, restore the originals, and collect a diagnostic report.
-Runs from the unpacked friend package (next to fc3_setup.py) and from the repo's tools folder.
+One self-contained window (and single-file .exe) for everything:
+- Pick/auto-detect Far Cry 3 folder
+- 1-click Install / Update (save backup + 4 GB LAA crash fix + native 32-bit dinput8.dll)
+- Choose Host or Join, configure Cutscene Skip keybind (all-players consensus, default F8)
+- Launch Far Cry 3 directly
+- Restore originals cleanly
+- Collect diagnostic report & open logs/backups
+- Auto-update from GitHub Releases (sockmilk1/FC3-Campaign-Coop) with SHA-256 verification
 """
+from __future__ import annotations
+
 import io
-import json
 import os
 import re
 import subprocess
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 import fc3_setup  # noqa: E402
+import fc3_updater  # noqa: E402
 
 CANDIDATES = (
     HERE.parent / "AnkerGames/Games/Far Cry 3-671/Far Cry 3",
@@ -28,6 +38,8 @@ CANDIDATES = (
     Path(r"E:\SteamLibrary\steamapps\common\Far Cry 3"),
 )
 
+SKIP_KEY_CHOICES = ("F6", "F7", "F8", "F9", "F10", "F11", "F12", "K", "BACKSPACE")
+
 
 def looks_like_game(p: Path) -> bool:
     return (p / "bin/FC3.dll").is_file() and (p / "data_win32/patch.fat").is_file()
@@ -36,7 +48,8 @@ def looks_like_game(p: Path) -> bool:
 def detect_ips() -> list[tuple[str, str]]:
     out = []
     try:
-        text = subprocess.check_output(["ipconfig"], text=True, errors="ignore", timeout=5)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        text = subprocess.check_output(["ipconfig"], text=True, errors="ignore", timeout=5, creationflags=creationflags)
     except Exception:
         return out
     adapter = ""
@@ -53,22 +66,27 @@ def detect_ips() -> list[tuple[str, str]]:
 
 
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, *, auto_check_updates: bool = True):
         super().__init__()
-        self.title("Far Cry 3 - Campaign Co-op (up to 4 players)")
-        self.geometry("760x640")
-        self.minsize(700, 600)
+        self.title(f"Far Cry 3 - Campaign Co-op v{fc3_updater.APP_VERSION} (up to 4 players)")
+        self.geometry("780x690")
+        self.minsize(720, 640)
         cfg = fc3_setup.load_config()
         self.game_var = tk.StringVar(value=cfg.get("game_dir", self.autodetect()))
         self.name_var = tk.StringVar(value=cfg.get("player_name", os.environ.get("USERNAME", "Player")))
         self.role_var = tk.StringVar(value="host" if cfg.get("role") == "host" else "join")
         host_ip = cfg.get("host_ip", "")
         self.ip_var = tk.StringVar(value="" if host_ip == "127.0.0.1" else host_ip)
+        self.skip_key_var = tk.StringVar(value=cfg.get("cutscene_skip_key", "F8"))
+        self.update_var = tk.StringVar(value=f"v{fc3_updater.APP_VERSION} (checking GitHub...)" if auto_check_updates else f"v{fc3_updater.APP_VERSION}")
+        self.pending_update: fc3_updater.UpdateInfo | None = None
         self.status_vars = {k: tk.StringVar(value="...") for k in ("game", "install", "laa", "running")}
-        self.buttons = []
+        self.buttons: list[ttk.Button] = []
         self.build_ui()
         self.refresh_status()
         self.after(2000, self.poll)
+        if auto_check_updates:
+            self.after(400, lambda: self.check_updates_async(silent=True))
 
     def autodetect(self) -> str:
         for c in CANDIDATES:
@@ -79,6 +97,16 @@ class App(tk.Tk):
     # ---------- UI ----------
     def build_ui(self):
         pad = {"padx": 10, "pady": 4}
+
+        upd = ttk.LabelFrame(self, text=f"Updates ({fc3_updater.GITHUB_REPO})")
+        upd.pack(fill="x", **pad)
+        ttk.Label(upd, textvariable=self.update_var, font=("Segoe UI", 9, "bold")).pack(side="left", padx=8, pady=5)
+        self.btn_apply_update = ttk.Button(upd, text="Download & Restart", command=self.do_apply_update)
+        self.btn_apply_update.state(["disabled"])
+        self.btn_apply_update.pack(side="right", padx=6, pady=4)
+        self.btn_check_update = ttk.Button(upd, text="Check for Updates", command=lambda: self.check_updates_async(silent=False))
+        self.btn_check_update.pack(side="right", padx=6, pady=4)
+
         f = ttk.LabelFrame(self, text="1. Far Cry 3 game folder (contains bin and data_win32)")
         f.pack(fill="x", **pad)
         ttk.Entry(f, textvariable=self.game_var).pack(side="left", fill="x", expand=True, padx=6, pady=6)
@@ -92,7 +120,7 @@ class App(tk.Tk):
             ttk.Label(st, textvariable=self.status_vars[key], font=("Segoe UI", 9, "bold")).grid(
                 row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=6)
 
-        inst = ttk.LabelFrame(self, text="2. Install / update (backs up saves and original files first)")
+        inst = ttk.LabelFrame(self, text="2. Install / update (instant native install - backs up saves & original files first)")
         inst.pack(fill="x", **pad)
         self.add_button(inst, "Install / Update", self.do_install, side="left")
         self.add_button(inst, "Restore originals", self.do_restore, side="right")
@@ -102,15 +130,19 @@ class App(tk.Tk):
         row = ttk.Frame(play)
         row.pack(fill="x", padx=6, pady=4)
         ttk.Label(row, text="Your name:").pack(side="left")
-        ttk.Entry(row, textvariable=self.name_var, width=18).pack(side="left", padx=6)
+        ttk.Entry(row, textvariable=self.name_var, width=16).pack(side="left", padx=6)
         ttk.Radiobutton(row, text="Host (I run the world)", variable=self.role_var, value="host",
-                        command=self.role_changed).pack(side="left", padx=10)
+                        command=self.role_changed).pack(side="left", padx=8)
         ttk.Radiobutton(row, text="Join a friend", variable=self.role_var, value="join",
                         command=self.role_changed).pack(side="left")
+        ttk.Label(row, text="Skip cutscene key:").pack(side="left", padx=(14, 4))
+        ttk.Combobox(row, textvariable=self.skip_key_var, values=SKIP_KEY_CHOICES, width=10, state="readonly").pack(side="left")
+
         self.join_row = ttk.Frame(play)
         self.join_row.pack(fill="x", padx=6, pady=2)
         ttk.Label(self.join_row, text="Host's IP address:").pack(side="left")
         ttk.Entry(self.join_row, textvariable=self.ip_var, width=22).pack(side="left", padx=6)
+
         self.host_row = ttk.Frame(play)
         self.host_row.pack(fill="x", padx=6, pady=2)
         ips = detect_ips()
@@ -118,8 +150,14 @@ class App(tk.Tk):
         ttk.Label(self.host_row, text="Give friends this IP: " +
                   (", ".join(f"{ip} ({k})" for k, ip in ips) or "none found")).pack(side="left")
         ttk.Button(self.host_row, text="Copy", width=6, command=self.copy_ip).pack(side="left", padx=8)
-        self.add_button(play, "Launch Far Cry 3", self.do_launch, side="left")
-        ttk.Label(play, text="In game: F9 = teleport to host (guests), F10 = status to log").pack(side="left", padx=10)
+
+        launch_row = ttk.Frame(play)
+        launch_row.pack(fill="x", padx=6, pady=2)
+        self.add_button(launch_row, "Launch Far Cry 3", self.do_launch, side="left")
+        ttk.Label(
+            launch_row,
+            text="Hotkeys: F7=Save | Skip Key (F8)=Vote Skip Cutscene (all players) | F9=TP to Host | F10=Status",
+        ).pack(side="left", padx=8)
 
         tools = ttk.LabelFrame(self, text="Help")
         tools.pack(fill="x", **pad)
@@ -127,7 +165,7 @@ class App(tk.Tk):
         self.add_button(tools, "Open co-op log", self.open_log, side="left")
         self.add_button(tools, "Open save backups", self.open_saves, side="left")
 
-        self.log = scrolledtext.ScrolledText(self, height=10, state="disabled", font=("Consolas", 9))
+        self.log = scrolledtext.ScrolledText(self, height=9, state="disabled", font=("Consolas", 9))
         self.log.pack(fill="both", expand=True, **pad)
         self.role_changed()
 
@@ -144,6 +182,91 @@ class App(tk.Tk):
         else:
             self.host_row.pack_forget()
             self.join_row.pack(fill="x", padx=6, pady=2)
+
+    # ---------- auto-updater ----------
+    def check_updates_async(self, *, silent: bool):
+        self.btn_check_update.state(["disabled"])
+        if not silent:
+            self.update_var.set("Checking GitHub Releases...")
+
+        def work():
+            info = None
+            err = None
+            try:
+                info = fc3_updater.check_for_update()
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+            self.after(0, lambda: self._on_update_checked(info, err, silent=silent))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_checked(self, info: fc3_updater.UpdateInfo | None, err: str | None, *, silent: bool):
+        self.btn_check_update.state(["!disabled"])
+        if err:
+            self.update_var.set(f"v{fc3_updater.APP_VERSION} (offline / check failed)")
+            if not silent:
+                self.say(f"Update check failed: {err}")
+            return
+        if info is None:
+            self.update_var.set(f"v{fc3_updater.APP_VERSION} (no release published yet)")
+            return
+        if info.is_update:
+            self.pending_update = info
+            self.update_var.set(f"Update available: v{info.version} (current: v{fc3_updater.APP_VERSION})")
+            self.btn_apply_update.state(["!disabled"])
+            self.say(f"New release {info.tag} is available on GitHub! Click 'Download & Restart' to auto-update.")
+        else:
+            self.pending_update = None
+            self.btn_apply_update.state(["disabled"])
+            self.update_var.set(f"v{fc3_updater.APP_VERSION} (up to date)")
+            if not silent:
+                self.say(f"You are on the latest version (v{fc3_updater.APP_VERSION}).")
+
+    def do_apply_update(self):
+        info = self.pending_update
+        if not info:
+            return
+        if not fc3_updater.is_frozen_exe():
+            if messagebox.askyesno(
+                "Update available",
+                f"Release {info.tag} is available. You are running from Python source; open the GitHub Release page?",
+            ):
+                webbrowser.open(info.release_url or f"https://github.com/{fc3_updater.GITHUB_REPO}/releases/latest")
+            return
+
+        current_exe = Path(sys.executable).resolve()
+        new_exe = current_exe.with_name(current_exe.name + ".new")
+        self.btn_apply_update.state(["disabled"])
+        self.btn_check_update.state(["disabled"])
+        self.say(f"Downloading {info.tag} from GitHub Releases...")
+
+        def work():
+            err = None
+            try:
+                def progress(done: int, total: int):
+                    if total > 0:
+                        pct = int(done * 100 / total)
+                        self.after(0, lambda p=pct: self.update_var.set(f"Downloading v{info.version}... {p}%"))
+
+                fc3_updater.download_and_verify_update(info, new_exe, progress_cb=progress)
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+            self.after(0, lambda: self._on_update_downloaded(current_exe, new_exe, info, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_downloaded(self, current_exe: Path, new_exe: Path, info: fc3_updater.UpdateInfo, err: str | None):
+        if err:
+            self.say(f"Auto-update failed: {err}")
+            self.update_var.set(f"Update failed (v{fc3_updater.APP_VERSION})")
+            self.btn_apply_update.state(["!disabled"])
+            self.btn_check_update.state(["!disabled"])
+            messagebox.showerror("Update failed", err)
+            return
+        self.say(f"Verified SHA-256 for v{info.version}. Restarting into updated app...")
+        fc3_updater.launch_self_replace_and_restart(current_exe, new_exe)
+        self.destroy()
+        sys.exit(0)
 
     # ---------- helpers ----------
     def game(self) -> Path | None:
@@ -175,8 +298,16 @@ class App(tk.Tk):
         ok = looks_like_game(p)
         self.status_vars["game"].set("found" if ok else "not set")
         if ok:
-            dll = (p / "bin/dinput8.dll").is_file() and (p / fc3_setup.BACKUP).is_dir()
-            self.status_vars["install"].set("yes" if dll else "no")
+            dll_path = p / "bin/dinput8.dll"
+            has_backup = (p / fc3_setup.BACKUP).is_dir()
+            if dll_path.is_file() and has_backup:
+                bundled = fc3_setup.find_native_dll()
+                if bundled and fc3_setup.sha256(dll_path) != fc3_setup.sha256(bundled):
+                    self.status_vars["install"].set("update ready (click Install / Update)")
+                else:
+                    self.status_vars["install"].set("yes (up to date)")
+            else:
+                self.status_vars["install"].set("no")
             laa = []
             for exe in fc3_setup.EXES:
                 try:
@@ -189,7 +320,10 @@ class App(tk.Tk):
             self.status_vars["install"].set("-")
             self.status_vars["laa"].set("-")
         try:
-            tasks = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], errors="ignore", timeout=5).lower()
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            tasks = subprocess.check_output(
+                ["tasklist", "/FO", "CSV", "/NH"], errors="ignore", timeout=5, creationflags=creationflags
+            ).lower()
             running = '"farcry3.exe"' in tasks or '"farcry3_d3d11.exe"' in tasks
         except Exception:
             running = False
@@ -235,8 +369,8 @@ class App(tk.Tk):
         g = self.game()
         if not g:
             return
-        self.say("Installing (can take a few minutes: unpacking and repacking the game archive)...")
-        self.run_task(lambda: fc3_setup.setup(g), "Install finished.")
+        self.say("Installing 4 GB crash fix, save backup, and native 4-player co-op DLL...")
+        self.run_task(lambda: fc3_setup.setup(g, patch_archives=False), "Install finished.")
 
     def do_restore(self):
         g = self.game()
@@ -263,18 +397,27 @@ class App(tk.Tk):
             messagebox.showwarning("Not installed", "Click Install / Update first.")
             return
         name = self.name_var.get().strip() or "Player"
-        self.run_task(lambda: fc3_setup.launch_game(g, name, host, ip), "Launching Far Cry 3...")
+        skip_key = self.skip_key_var.get().strip() or "F8"
+        self.run_task(
+            lambda: fc3_setup.launch_game(g, name, host, ip, cutscene_skip_key=skip_key),
+            "Launching Far Cry 3...",
+        )
 
     def do_report(self):
-        script = HERE / "fc3_report.ps1"
+        script = fc3_setup.resource_path("fc3_report.ps1")
         if not script.is_file():
-            script = HERE / "FC3_Report.ps1"
+            script = fc3_setup.resource_path("FC3_Report.ps1")
         g = self.game_var.get().strip()
         out = Path.home() / "Desktop" / "fc3_report.txt"
 
         def work():
-            subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                            "-NoPrompt", "-GameDir", g, "-OutFile", str(out)], check=False)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                 "-NoPrompt", "-GameDir", g, "-OutFile", str(out)],
+                check=False,
+                creationflags=creationflags,
+            )
             print(f"Saved {out}")
         self.run_task(work, "Report done. Send that file if asked.")
 

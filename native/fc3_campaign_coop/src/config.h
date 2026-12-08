@@ -13,6 +13,8 @@ struct Config {
     uint16_t sync_port = 47353;          // Matches existing firewall port
     uint8_t max_players = 4;
     float tether_radius_m = 110.0f;      // Solo streaming bubble safety threshold
+    uint16_t cutscene_skip_vk = 0x77;    // Default VK_F8 (all-players consensus skip)
+    std::string cutscene_skip_key = "F8";
     std::string host_ip = "127.0.0.1";
     std::string player_name = "Player";
 };

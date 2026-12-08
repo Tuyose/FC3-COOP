@@ -8,7 +8,11 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "FC3CampaignCoop MUST be built as 32-bit x86 (Win32) to match Far Cry 3.")
 endif()
 
-set(MINHOOK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../refs/far_cry_3/ext/MinHook")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/MinHook/include/MinHook.h")
+    set(MINHOOK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/MinHook")
+else()
+    set(MINHOOK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../refs/far_cry_3/ext/MinHook")
+endif()
 
 add_library(dinput8 SHARED
     src/main.cpp

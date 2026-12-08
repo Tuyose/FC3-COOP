@@ -257,9 +257,9 @@ struct LuaCallS {
 };
 
 // Embedded self-contained 4-player Lua runtime injected directly into the live game lua_State*
-// from CTimer::Update — works on any save, any chapter, with or without patch.fat Lua edits!
+// from CTimer::Update — every function stays <= 6 locals to respect Dunia 2 Lua 5.1's register cap!
 const char* const kCoopBootstrapLua = R"LUA(
-FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0 };
+FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false };
 
 FC3CoopRT.archetypes = {
     [0] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
@@ -272,94 +272,159 @@ function FC3Coop_Log(msg)
     DoConsoleCommand("__coop:log:" .. tostring(msg));
 end;
 
+function FC3Coop_HookCutscenes()
+    if (FC3CoopRT.csHooked or GetSequenceManager == nil) then return; end;
+    local ok, sm = pcall(GetSequenceManager);
+    if (not ok or sm == nil) then return; end;
+    FC3CoopRT.csHooked = true;
+    local o1 = sm.StartCinematicSequenceWithMetaId;
+    if (type(o1) == "function") then
+        sm.StartCinematicSequenceWithMetaId = function(self, meta, ent, seq)
+            FC3CoopRT.csEnt = ent;
+            FC3CoopRT.csSeq = seq;
+            return o1(self, meta, ent, seq);
+        end;
+    end;
+    local o2 = sm.StartCinematicSequenceFromBeginningWithMetaId;
+    if (type(o2) == "function") then
+        sm.StartCinematicSequenceFromBeginningWithMetaId = function(self, meta, ent, seq)
+            FC3CoopRT.csEnt = ent;
+            FC3CoopRT.csSeq = seq;
+            return o2(self, meta, ent, seq);
+        end;
+    end;
+end;
+
+function FC3Coop_DoCutsceneSkip()
+    local want, voters, req = DoConsoleCommand("__coop:pop_cutscene_skip");
+    if (not want) then return; end;
+    local s = FC3CoopRT;
+    if (s.csEnt ~= nil and s.csSeq ~= nil and GetSequenceManager ~= nil) then
+        pcall(function() GetSequenceManager():SkipCinematicSequence(s.csEnt, s.csSeq); end);
+        s.csEnt, s.csSeq = nil, nil;
+    end;
+    if (CAPI_Cinema ~= nil and CAPI_Cinema.StopFullscreenVideo ~= nil) then
+        pcall(function() CAPI_Cinema.StopFullscreenVideo(); end);
+    end;
+    FC3Coop_Log("Consensus cutscene skip executed (" .. tostring(voters) .. "/" .. tostring(req) .. " players voted)");
+end;
+
+function FC3Coop_DoTether(player)
+    local want, hx, hy, hz = DoConsoleCommand("__coop:pop_tether");
+    if (not want or hx == nil or hy == nil or hz == nil) then return; end;
+    local dest = { hx + 1.5, hy, hz + 0.25 };
+    local ok = pcall(function() CAPI_Entity.TeleportEntityPos(player, dest, true); end);
+    if (not ok) then
+        pcall(function() CAPI_Entity.SetEntityPositionVec3(player, dest); end);
+    end;
+    FC3CoopRT.px, FC3CoopRT.py, FC3CoopRT.pz = dest[1], dest[2], dest[3];
+    FC3Coop_Log("F9 teleported local player to host (" .. string.format("%.1f, %.1f, %.1f", hx, hy, hz) .. ")");
+end;
+
+function FC3Coop_ClearPeer(slot)
+    local p = FC3CoopRT.peers[slot];
+    if (p and p.entity ~= nil) then
+        if (IsEntityValid(p.entity)) then
+            pcall(function() CAPI_Entity.RemoveEntity(p.entity); end);
+        end;
+        FC3CoopRT.peers[slot] = nil;
+        FC3Coop_Log("Removed body for disconnected slot " .. slot);
+    end;
+end;
+
+function FC3Coop_DistSq(pos)
+    local s = FC3CoopRT;
+    local dx = pos[1] - s.px;
+    local dy = pos[2] - s.py;
+    local dz = pos[3] - s.pz;
+    return dx * dx + dy * dy + dz * dz;
+end;
+
+function FC3Coop_SpawnPeer(slot, p, pos, rot)
+    local s = FC3CoopRT;
+    local wait = p.attempts < 10 and 20 or 100;
+    if (p.lastAttempt ~= nil and s.ticks - p.lastAttempt < wait) then return; end;
+    local arch = s.archetypes[slot] or s.archetypes[3];
+    if (p.attempts % 2 == 1) then arch = s.archetypes[3]; end;
+    p.attempts = p.attempts + 1;
+    p.lastAttempt = s.ticks;
+    p.acquired, p.acquireTick, p.unloaded = false, nil, 0;
+    p.entity = SpawnEntityFromArchetype(arch, pos[1], pos[2], pos[3], rot[1], rot[2], rot[3]);
+    FC3Coop_Log("Slot " .. slot .. " spawn #" .. p.attempts .. " (" .. arch .. ") -> " .. tostring(p.entity));
+end;
+
+function FC3Coop_AcquirePeer(slot, p, ent)
+    local s = FC3CoopRT;
+    if (p.acquired or (p.acquireTick ~= nil and s.ticks - p.acquireTick < 20)) then return; end;
+    p.acquireTick = s.ticks;
+    local ok, res = pcall(function() return CAPI_AI.AcquireControl(ent, true); end);
+    p.acquired = ok and res == true;
+    if (p.acquired) then
+        pcall(function() CAPI_Pawn.ShutdownGOSM(ent); end);
+        FC3Coop_Log("Slot " .. slot .. " body loaded & AI control acquired");
+    end;
+end;
+
+function FC3Coop_SyncPeer(slot, p, pos, rot)
+    local ent = p.entity;
+    local valid = ent ~= nil and IsEntityValid(ent);
+    if (valid and CAPI_Entity.IsEntityLoaded(ent)) then
+        p.unloaded = 0;
+        FC3Coop_AcquirePeer(slot, p, ent);
+        CAPI_Entity.SetEntityPositionVec3(ent, pos);
+        CAPI_Entity.SetEntityAngles(ent, rot);
+    elseif (ent ~= nil) then
+        p.unloaded = p.unloaded + 1;
+        if (p.unloaded >= 100) then
+            if (valid) then pcall(function() CAPI_Entity.RemoveEntity(ent); end); end;
+            p.entity, p.unloaded = nil, 0;
+            FC3Coop_Log("Slot " .. slot .. " body unloaded for 5s; respawning");
+        end;
+    end;
+end;
+
+function FC3Coop_HandleActive(slot, pos, rot)
+    local s = FC3CoopRT;
+    local p = s.peers[slot];
+    if (p == nil) then
+        p = { attempts = 0, lastAttempt = nil, acquired = false, acquireTick = nil, unloaded = 0 };
+        s.peers[slot] = p;
+    end;
+    if (FC3Coop_DistSq(pos) > s.maxDistSq) then return; end;
+    if (p.entity == nil or not IsEntityValid(p.entity)) then
+        FC3Coop_SpawnPeer(slot, p, pos, rot);
+    end;
+    FC3Coop_SyncPeer(slot, p, pos, rot);
+end;
+
+function FC3Coop_UpdateSlot(slot)
+    local active, x, y, z, rx, ry, rz = DoConsoleCommand("__coop:peer:" .. slot);
+    if (not active) then
+        FC3Coop_ClearPeer(slot);
+        return;
+    end;
+    FC3Coop_HandleActive(slot, { x, y, z }, { rx or 0, ry or 0, rz or 0 });
+end;
+
 function FC3Coop_Tick()
     local s = FC3CoopRT;
     s.ticks = s.ticks + 1;
-
+    FC3Coop_HookCutscenes();
+    FC3Coop_DoCutsceneSkip();
+    if (GetLocalPlayerId == nil or CAPI_Entity == nil) then return; end;
     local player = GetLocalPlayerId();
     if (player == nil or player == GetInvalidEntityId() or not CAPI_Entity.IsEntityLoaded(player)) then
         return;
     end;
-
-    local px = CAPI_Entity.GetEntityPosition(player, 0);
-    local py = CAPI_Entity.GetEntityPosition(player, 1);
-    local pz = CAPI_Entity.GetEntityPosition(player, 2);
-
-    local conn, localSlot, peerCount, tetherRadius = DoConsoleCommand("__coop:info");
-    tetherRadius = tetherRadius or 110;
-    local maxDistSq = tetherRadius * tetherRadius;
-
-    -- F9 Teleport-to-Host handler
-    local wantTether, hx, hy, hz = DoConsoleCommand("__coop:pop_tether");
-    if (wantTether and hx and hy and hz) then
-        local dest = { hx + 1.5, hy, hz + 0.25 };
-        local okTel = pcall(function() CAPI_Entity.TeleportEntityPos(player, dest, true); end);
-        if (not okTel) then
-            pcall(function() CAPI_Entity.SetEntityPositionVec3(player, dest); end);
-        end;
-        px, py, pz = hx + 1.5, hy, hz + 0.25;
-        FC3Coop_Log("F9 teleported local player to host (" .. string.format("%.1f, %.1f, %.1f", hx, hy, hz) .. ")");
-    end;
-
+    s.px = CAPI_Entity.GetEntityPosition(player, 0);
+    s.py = CAPI_Entity.GetEntityPosition(player, 1);
+    s.pz = CAPI_Entity.GetEntityPosition(player, 2);
+    local _, _, _, radius = DoConsoleCommand("__coop:info");
+    radius = radius or 110;
+    s.maxDistSq = radius * radius;
+    FC3Coop_DoTether(player);
     for slot = 0, 3 do
-        local active, x, y, z, rx, ry, rz = DoConsoleCommand("__coop:peer:" .. slot);
-        local p = s.peers[slot];
-        if (not active) then
-            if (p and p.entity ~= nil) then
-                if (IsEntityValid(p.entity)) then
-                    pcall(function() CAPI_Entity.RemoveEntity(p.entity); end);
-                end;
-                s.peers[slot] = nil;
-                FC3Coop_Log("Removed body for disconnected slot " .. slot);
-            end;
-        else
-            if (p == nil) then
-                p = { attempts = 0, lastAttempt = nil, acquired = false, acquireTick = nil, unloaded = 0 };
-                s.peers[slot] = p;
-            end;
-            local distSq = (x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2;
-            if (distSq <= maxDistSq) then
-                if (p.entity == nil or not IsEntityValid(p.entity)) then
-                    local wait = p.attempts < 10 and 20 or 100;
-                    if (p.lastAttempt == nil or s.ticks - p.lastAttempt >= wait) then
-                        local arch = s.archetypes[slot] or s.archetypes[3];
-                        if (p.attempts % 2 == 1) then
-                            arch = s.archetypes[3];
-                        end;
-                        p.attempts = p.attempts + 1;
-                        p.lastAttempt = s.ticks;
-                        p.acquired, p.acquireTick, p.unloaded = false, nil, 0;
-                        p.entity = SpawnEntityFromArchetype(arch, x, y, z, rx or 0, ry or 0, rz or 0);
-                        FC3Coop_Log("Slot " .. slot .. " spawn #" .. p.attempts .. " (" .. arch .. ") -> " .. tostring(p.entity));
-                    end;
-                end;
-
-                local ent = p.entity;
-                local valid = ent ~= nil and IsEntityValid(ent);
-                local loaded = valid and CAPI_Entity.IsEntityLoaded(ent);
-                if (loaded) then
-                    p.unloaded = 0;
-                    if (not p.acquired and (p.acquireTick == nil or s.ticks - p.acquireTick >= 20)) then
-                        p.acquireTick = s.ticks;
-                        local ok, res = pcall(function() return CAPI_AI.AcquireControl(ent, true); end);
-                        p.acquired = ok and res == true;
-                        if (p.acquired) then
-                            pcall(function() CAPI_Pawn.ShutdownGOSM(ent); end);
-                            FC3Coop_Log("Slot " .. slot .. " body loaded & AI control acquired");
-                        end;
-                    end;
-                    CAPI_Entity.SetEntityPositionVec3(ent, { x, y, z });
-                    CAPI_Entity.SetEntityAngles(ent, { rx or 0, ry or 0, rz or 0 });
-                elseif (ent ~= nil) then
-                    p.unloaded = p.unloaded + 1;
-                    if (p.unloaded >= 100) then
-                        if (valid) then pcall(function() CAPI_Entity.RemoveEntity(ent); end); end;
-                        p.entity, p.unloaded = nil, 0;
-                        FC3Coop_Log("Slot " .. slot .. " body unloaded for 5s; respawning");
-                    end;
-                end;
-            end;
-        end;
+        FC3Coop_UpdateSlot(slot);
     end;
 end;
 
@@ -718,6 +783,26 @@ int EngineBridge::on_lua_console_command(void* L) {
         }
         lua_push_bool(L, false);
         return 1;
+    }
+
+    if (std::strcmp(sub, "pop_cutscene_skip") == 0) {
+        uint8_t voters = 0, required = 0;
+        if (net_ && net_->consume_cutscene_skip_exec(&voters, &required)) {
+            lua_push_bool(L, true);
+            lua_push_float(L, static_cast<float>(voters));
+            lua_push_float(L, static_cast<float>(required));
+            return 3;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "cutscene_state") == 0) {
+        uint8_t voted = 0, required = 0;
+        if (net_) net_->get_cutscene_vote_status(voted, required);
+        lua_push_float(L, static_cast<float>(voted));
+        lua_push_float(L, static_cast<float>(required));
+        return 2;
     }
 
     if (std::strncmp(sub, "log:", 4) == 0) {

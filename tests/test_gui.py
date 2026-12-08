@@ -14,7 +14,7 @@ class GuiSmoke(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         try:
-            app = mod.App()
+            app = mod.App(auto_check_updates=False)
         except Exception as e:  # no display
             self.skipTest(f"no display: {e}")
         app.update()
@@ -22,6 +22,7 @@ class GuiSmoke(unittest.TestCase):
         app.role_changed()
         app.role_var.set("host")
         app.role_changed()
+        self.assertEqual(app.skip_key_var.get(), "F8")
         app.refresh_status()
         self.assertIn(app.status_vars["running"].get(), ("yes", "no"))
         app.destroy()
