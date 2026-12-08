@@ -261,7 +261,7 @@ struct LuaCallS {
 // from CTimer::Update — split across two chunks to stay well under MSVC's 16 KB literal limit,
 // and every function stays <= 6 locals to respect Dunia 2 Lua 5.1's register cap!
 const char* const kCoopBootstrapLua1 = R"LUA(
-FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false, evHooked = false, msHooked = false, fireTicks = 0, deadApplied = {}, nearVehs = {}, nearNpcs = {}, nearDoors = {}, doorYaw = {}, netMap = {}, driverVeh = {}, vehIdx = 1, scanLogged = false };
+FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false, evHooked = false, msHooked = false, fireTicks = 0, deadApplied = {}, nearVehs = {}, nearNpcs = {}, nearDoors = {}, doorYaw = {}, netMap = {}, driverVeh = {}, vehIdx = 1, scanLogged = false, downed = false, downTicks = 0, revHold = 0 };
 
 FC3CoopRT.archetypes = {
     [0] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
@@ -317,6 +317,7 @@ function FC3Coop_HookCombatEvents(player)
     local ok, egm = pcall(CEntityGroupManager_GetInstance);
     if (not ok or egm == nil) then return; end;
     FC3CoopRT.evHooked = true;
+    FC3CoopRT.hpId = (GetNoCaseStringID ~= nil) and GetNoCaseStringID("health") or nil;
     FC3CoopRT.ev = {
         OnDie = function(self, ev, inst, reason, victim, emitter)
             if (victim == nil) then return; end;
@@ -328,6 +329,16 @@ function FC3Coop_HookCombatEvents(player)
         OnShoot = function(self, ev, wielder, name, cls, ammo)
             FC3CoopRT.fireTicks = 6;
         end,
+        OnCounter = function(self, ev, ctr, oldv, newv, inst, src, vic)
+            if (FC3CoopRT.downed or newv == nil or newv > 15) then return; end;
+            if (FC3CoopRT.hpId ~= nil and ctr ~= FC3CoopRT.hpId) then return; end;
+            if (GetLocalPlayerId ~= nil and vic == GetLocalPlayerId()) then
+                local _, _, peers = DoConsoleCommand("__coop:poll_revive");
+                if (peers ~= nil and peers >= 2) then
+                    FC3Coop_EnterDowned(vic);
+                end;
+            end;
+        end,
         OnAlarm = function(self, ev, user, alarmId)
             if (alarmId == nil) then return; end;
             local st = (CAPI_Entity ~= nil and CAPI_Entity.GetAlarmState ~= nil) and CAPI_Entity.GetAlarmState(alarmId) or 1;
@@ -336,6 +347,7 @@ function FC3Coop_HookCombatEvents(player)
     };
     pcall(egm.RegisterScriptEvent, egm, player, "Die", FC3CoopRT.ev, "OnDie");
     pcall(egm.RegisterScriptEvent, egm, player, "CFCXWeaponShootEvent", FC3CoopRT.ev, "OnShoot");
+    pcall(egm.RegisterScriptEvent, egm, player, "CCounterEvent", FC3CoopRT.ev, "OnCounter");
     if (CScriptCallbackSystem_GetInstance ~= nil) then
         local ok2, scs = pcall(CScriptCallbackSystem_GetInstance);
         if (ok2 and scs ~= nil) then
@@ -904,6 +916,101 @@ function FC3Coop_DoEntitySpawns()
     FC3Coop_BindSpawn(netStr, arch, x, y, z);
 end;
 
+function FC3Coop_EnterDowned(player)
+    local s = FC3CoopRT;
+    if (s.downed) then return; end;
+    s.downed, s.downTicks = true, 0;
+    if (CAPI_Pawn ~= nil) then
+        if (CAPI_Pawn.SetPawnHealth ~= nil) then pcall(CAPI_Pawn.SetPawnHealth, player, player, 25); end;
+        if (CAPI_Pawn.SetPawnStance ~= nil) then pcall(CAPI_Pawn.SetPawnStance, player, 1); end;
+        if (CAPI_Pawn.SetNoWeaponMode ~= nil) then pcall(CAPI_Pawn.SetNoWeaponMode, player, true, false); end;
+    end;
+    if (SendRegisteredEventToEntity ~= nil) then
+        pcall(SendRegisteredEventToEntity, player, "CFCXCountersComponent_SetInvincible", {});
+    end;
+    if (CAPI_Player ~= nil) then
+        if (CAPI_Player.SetSprinting ~= nil) then pcall(CAPI_Player.SetSprinting, player, false); end;
+        if (CAPI_Player.SetMovementSensitivity ~= nil) then pcall(CAPI_Player.SetMovementSensitivity, player, 0.20); end;
+    end;
+    DoConsoleCommand("__coop:set_downed:1");
+    FC3Coop_Log("KNOCKED DOWN! Hold E or F6 near downed teammate for 2.5s to revive (45s bleedout; both downed = normal respawn)");
+end;
+
+function FC3Coop_ExitDowned(player, lethal)
+    local s = FC3CoopRT;
+    s.downed, s.downTicks = false, 0;
+    if (SendRegisteredEventToEntity ~= nil) then
+        pcall(SendRegisteredEventToEntity, player, "CFCXCountersComponent_UnsetInvincible", {});
+    end;
+    if (CAPI_Player ~= nil and CAPI_Player.SetMovementSensitivity ~= nil) then
+        pcall(CAPI_Player.SetMovementSensitivity, player, 1.0);
+    end;
+    if (CAPI_Pawn ~= nil and CAPI_Pawn.SetNoWeaponMode ~= nil) then
+        pcall(CAPI_Pawn.SetNoWeaponMode, player, false, false);
+    end;
+    DoConsoleCommand("__coop:set_downed:0");
+    if (lethal) then
+        FC3Coop_Log("Team wipe / bleedout -> triggering normal Far Cry 3 death & respawn");
+        if (CAPI_Pawn ~= nil and CAPI_Pawn.DamagePawn ~= nil) then
+            pcall(CAPI_Pawn.DamagePawn, player, player, 100000);
+        end;
+    else
+        if (CAPI_Pawn ~= nil) then
+            if (CAPI_Pawn.SetPawnHealth ~= nil) then pcall(CAPI_Pawn.SetPawnHealth, player, player, 60); end;
+            if (CAPI_Pawn.SetPawnStance ~= nil) then pcall(CAPI_Pawn.SetPawnStance, player, 0); end;
+        end;
+        FC3Coop_Log("REVIVED by teammate! Restored to 60 HP.");
+    end;
+end;
+
+function FC3Coop_TickDowned(player)
+    local s = FC3CoopRT;
+    local rev, wipe, peers = DoConsoleCommand("__coop:poll_revive");
+    if (not s.downed) then
+        if (wipe) then FC3Coop_ExitDowned(player, true); end;
+        return;
+    end;
+    s.downTicks = s.downTicks + 1;
+    if (s.downTicks % 15 == 0 and CAPI_Pawn ~= nil and CAPI_Pawn.SetPawnStance ~= nil) then
+        pcall(CAPI_Pawn.SetPawnStance, player, 1);
+    end;
+    if (rev) then
+        FC3Coop_ExitDowned(player, false);
+    elseif (wipe or s.downTicks >= 2700 or (peers ~= nil and peers < 2)) then
+        FC3Coop_ExitDowned(player, true);
+    end;
+end;
+
+function FC3Coop_TryReviveSlot(sl)
+    local s = FC3CoopRT;
+    local p = s.peers[sl];
+    if (p == nil or p.entity == nil or not IsEntityValid(p.entity)) then return false; end;
+    if (not DoConsoleCommand("__coop:is_downed:" .. sl)) then return false; end;
+    local d2 = FC3Coop_EntDist2(p.entity, s.px or 0, s.py or 0, s.pz or 0);
+    if (d2 > 12.25) then return false; end;
+    if (DoConsoleCommand("__coop:revive_hold")) then
+        s.revHold = (s.revHold or 0) + 1;
+        if (s.revHold == 1) then FC3Coop_Log("Reviving downed teammate in slot " .. sl .. " (hold E or F6 for 2.5s)..."); end;
+        if (s.revHold >= 150) then
+            s.revHold = 0;
+            DoConsoleCommand("__coop:do_revive:" .. sl);
+            FC3Coop_Log("Successfully revived teammate in slot " .. sl .. "!");
+        end;
+        return true;
+    end;
+    return false;
+end;
+
+function FC3Coop_TryRevive()
+    local s = FC3CoopRT;
+    if (s.downed) then s.revHold = 0; return; end;
+    local holding = false;
+    for sl = 0, 3 do
+        if (FC3Coop_TryReviveSlot(sl)) then holding = true; end;
+    end;
+    if (not holding) then s.revHold = 0; end;
+end;
+
 function FC3Coop_Tick()
     local s = FC3CoopRT;
     s.ticks = s.ticks + 1;
@@ -924,6 +1031,7 @@ function FC3Coop_Tick()
     s.px = CAPI_Entity.GetEntityPosition(player, 0);
     s.py = CAPI_Entity.GetEntityPosition(player, 1);
     s.pz = CAPI_Entity.GetEntityPosition(player, 2);
+    FC3Coop_TickDowned(player);
     FC3Coop_ScanWorld(player);
     FC3Coop_PublishLocal(player);
     FC3Coop_SyncVehicle(player);
@@ -943,6 +1051,7 @@ function FC3Coop_Tick()
     for sl = 0, 3 do
         FC3Coop_UpdateSlot(sl);
     end;
+    FC3Coop_TryRevive();
 end;
 
 DoConsoleCommand("__coop:register_tick", FC3Coop_Tick);
@@ -1533,6 +1642,47 @@ int EngineBridge::on_lua_console_command(void* L) {
 
     if (std::strcmp(sub, "is_host") == 0) {
         lua_push_bool(L, net_ ? net_->is_host() : cfg_.is_host);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "set_downed:", 11) == 0 && net_) {
+        net_->set_local_downed(std::atoi(sub + 11) != 0);
+        lua_push_bool(L, true);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "poll_revive") == 0 && net_) {
+        lua_push_bool(L, net_->consume_revive_received());
+        lua_push_bool(L, net_->consume_team_wipe());
+        lua_push_float(L, static_cast<float>(net_->connected_peer_count()));
+        return 3;
+    }
+
+    if (std::strcmp(sub, "revive_hold") == 0) {
+        bool fg = false;
+        HWND hwnd = GetForegroundWindow();
+        if (hwnd) {
+            DWORD fg_pid = 0;
+            GetWindowThreadProcessId(hwnd, &fg_pid);
+            fg = (fg_pid == GetCurrentProcessId());
+        }
+        const bool held = fg && (((GetAsyncKeyState('E') & 0x8000) != 0) || ((GetAsyncKeyState(VK_F6) & 0x8000) != 0));
+        lua_push_bool(L, held);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "is_downed:", 10) == 0 && net_) {
+        const int sl = std::atoi(sub + 10);
+        lua_push_bool(L, sl >= 0 && sl < static_cast<int>(MAX_COOP_PLAYERS) && net_->is_slot_downed(static_cast<uint8_t>(sl)));
+        return 1;
+    }
+
+    if (std::strncmp(sub, "do_revive:", 10) == 0 && net_) {
+        const int sl = std::atoi(sub + 10);
+        if (sl >= 0 && sl < static_cast<int>(MAX_COOP_PLAYERS)) {
+            net_->send_revive(static_cast<uint8_t>(sl));
+        }
+        lua_push_bool(L, true);
         return 1;
     }
 

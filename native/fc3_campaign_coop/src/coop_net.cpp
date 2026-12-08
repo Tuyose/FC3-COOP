@@ -98,6 +98,9 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         cutscene_skip_pending_ = false;
         cutscene_skip_voters_ = 0;
         cutscene_skip_required_ = 0;
+        downed_mask_ = 0;
+        pending_revive_received_ = false;
+        pending_team_wipe_ = false;
         pending_combat_.clear();
         pending_spawns_.clear();
         pending_missions_.clear();
@@ -612,6 +615,76 @@ void CoopNet::get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required
     out_required = popcount_u8(req_mask);
 }
 
+void CoopNet::set_local_downed(bool downed) {
+    if (!running_.load()) return;
+    const uint8_t my_slot = local_slot_.load();
+    bool trigger_wipe = false;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (downed) {
+            downed_mask_ |= static_cast<uint8_t>(1u << (my_slot & 3u));
+        } else {
+            downed_mask_ &= static_cast<uint8_t>(~(1u << (my_slot & 3u)));
+        }
+        if (cfg_.is_host && downed) {
+            const uint8_t req = connected_real_mask_locked();
+            if (req != 0 && (downed_mask_ & req) == req) {
+                downed_mask_ = 0;
+                pending_team_wipe_ = true;
+                trigger_wipe = true;
+            }
+        }
+    }
+    ActionReqPayload req{};
+    req.kind = 5;
+    req.instigator_slot = my_slot;
+    req.target_net_id = my_slot;
+    req.value = downed ? 1.0f : 0.0f;
+    send_reliable_to_all(PacketType::ActionReq, &req, sizeof(req));
+    if (trigger_wipe) {
+        log_msg("[CoopNet] ALL connected players downed -> Team Wipe! Broadcasting normal respawn.");
+        ActionReqPayload wipe{};
+        wipe.kind = 7;
+        wipe.instigator_slot = 0;
+        send_reliable_to_all(PacketType::ActionReq, &wipe, sizeof(wipe));
+    }
+}
+
+void CoopNet::send_revive(uint8_t target_slot) {
+    if (!running_.load() || target_slot >= MAX_COOP_PLAYERS) return;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        downed_mask_ &= static_cast<uint8_t>(~(1u << (target_slot & 3u)));
+    }
+    ActionReqPayload req{};
+    req.kind = 6;
+    req.instigator_slot = local_slot_.load();
+    req.target_net_id = target_slot;
+    req.value = 60.0f;
+    send_reliable_to_all(PacketType::ActionReq, &req, sizeof(req));
+    log_msg("[CoopNet] Sent reliable Revive for slot %u.", target_slot);
+}
+
+bool CoopNet::is_slot_downed(uint8_t slot) const {
+    if (slot >= MAX_COOP_PLAYERS) return false;
+    std::lock_guard<std::mutex> lock(mtx_);
+    return (downed_mask_ & static_cast<uint8_t>(1u << slot)) != 0;
+}
+
+bool CoopNet::consume_revive_received() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!pending_revive_received_) return false;
+    pending_revive_received_ = false;
+    return true;
+}
+
+bool CoopNet::consume_team_wipe() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!pending_team_wipe_) return false;
+    pending_team_wipe_ = false;
+    return true;
+}
+
 void CoopNet::send_action_req(uint8_t kind, uint64_t target_net_id, float value) {
     if (!running_.load() || target_net_id == 0 || target_net_id == INVALID_ENTITY_ID) return;
     ActionReqPayload req{};
@@ -1061,31 +1134,22 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             ActionReqPayload req{};
             std::memcpy(&req, payload, sizeof(req));
             req.instigator_slot = static_cast<uint8_t>(sender_slot);
+            bool trigger_wipe = false;
             {
                 std::lock_guard<std::mutex> lock(mtx_);
-                if (pending_combat_.size() < 64) {
-                    pending_combat_.push_back(req);
-                }
-                if (req.kind == 2) {
-                    if (host_dead_entities_.size() < 512) {
-                        bool seen = false;
-                        for (uint64_t id : host_dead_entities_) {
-                            if (id == req.target_net_id) { seen = true; break; }
+                if (req.kind == 5) {
+                    const uint8_t bit = static_cast<uint8_t>(1u << (sender_slot & 3));
+                    if (req.value > 0.5f) {
+                        downed_mask_ |= bit;
+                        const uint8_t req_mask = connected_real_mask_locked();
+                        if (req_mask != 0 && (downed_mask_ & req_mask) == req_mask) {
+                            downed_mask_ = 0;
+                            pending_team_wipe_ = true;
+                            trigger_wipe = true;
                         }
-                        if (!seen) host_dead_entities_.push_back(req.target_net_id);
+                    } else {
+                        downed_mask_ &= static_cast<uint8_t>(~bit);
                     }
-                    EntityDeathPayload dp{req.target_net_id, req.instigator_slot};
-                    for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
-                        if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
-                            replies.push_back(build_datagram_locked(
-                                peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
-                                COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
-                                PacketType::EntityDeath, PKT_FLAG_RELIABLE, 0, &dp, sizeof(dp), now));
-                        }
-                    }
-                    log_msg("[CoopNet] Guest slot %d killed entity %llu -> relayed reliable EntityDeath.",
-                            sender_slot, static_cast<unsigned long long>(req.target_net_id));
-                } else {
                     for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
                         if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
                             replies.push_back(build_datagram_locked(
@@ -1094,9 +1158,64 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                                 PacketType::ActionReq, PKT_FLAG_RELIABLE, 0, &req, sizeof(req), now));
                         }
                     }
+                } else if (req.kind == 6) {
+                    const uint8_t tslot = static_cast<uint8_t>(req.target_net_id & 3ULL);
+                    downed_mask_ &= static_cast<uint8_t>(~(1u << tslot));
+                    if (tslot == 0) {
+                        pending_revive_received_ = true;
+                        log_msg("[CoopNet] Revived by slot %d!", sender_slot);
+                    }
+                    for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
+                        if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
+                            replies.push_back(build_datagram_locked(
+                                peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
+                                COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
+                                PacketType::ActionReq, PKT_FLAG_RELIABLE, 0, &req, sizeof(req), now));
+                        }
+                    }
+                } else {
+                    if (pending_combat_.size() < 64) {
+                        pending_combat_.push_back(req);
+                    }
+                    if (req.kind == 2) {
+                        if (host_dead_entities_.size() < 512) {
+                            bool seen = false;
+                            for (uint64_t id : host_dead_entities_) {
+                                if (id == req.target_net_id) { seen = true; break; }
+                            }
+                            if (!seen) host_dead_entities_.push_back(req.target_net_id);
+                        }
+                        EntityDeathPayload dp{req.target_net_id, req.instigator_slot};
+                        for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
+                            if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
+                                replies.push_back(build_datagram_locked(
+                                    peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
+                                    COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
+                                    PacketType::EntityDeath, PKT_FLAG_RELIABLE, 0, &dp, sizeof(dp), now));
+                            }
+                        }
+                        log_msg("[CoopNet] Guest slot %d killed entity %llu -> relayed reliable EntityDeath.",
+                                sender_slot, static_cast<unsigned long long>(req.target_net_id));
+                    } else {
+                        for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
+                            if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
+                                replies.push_back(build_datagram_locked(
+                                    peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
+                                    COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
+                                    PacketType::ActionReq, PKT_FLAG_RELIABLE, 0, &req, sizeof(req), now));
+                            }
+                        }
+                    }
                 }
             }
             send_datagrams(replies);
+            if (trigger_wipe) {
+                log_msg("[CoopNet] ALL connected players downed -> Team Wipe! Broadcasting normal respawn.");
+                ActionReqPayload wipe{};
+                wipe.kind = 7;
+                wipe.instigator_slot = 0;
+                send_reliable_to_all(PacketType::ActionReq, &wipe, sizeof(wipe));
+            }
         }
         hdr.sender_slot = static_cast<uint8_t>(sender_slot);
     } else {
@@ -1226,7 +1345,20 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             ActionReqPayload req{};
             std::memcpy(&req, payload, sizeof(req));
             std::lock_guard<std::mutex> lock(mtx_);
-            if (pending_combat_.size() < 64) {
+            if (req.kind == 5) {
+                const uint8_t tslot = static_cast<uint8_t>(req.target_net_id & 3ULL);
+                if (req.value > 0.5f) downed_mask_ |= static_cast<uint8_t>(1u << tslot);
+                else downed_mask_ &= static_cast<uint8_t>(~(1u << tslot));
+            } else if (req.kind == 6) {
+                const uint8_t tslot = static_cast<uint8_t>(req.target_net_id & 3ULL);
+                downed_mask_ &= static_cast<uint8_t>(~(1u << tslot));
+                if (tslot == local_slot_.load()) {
+                    pending_revive_received_ = true;
+                }
+            } else if (req.kind == 7) {
+                downed_mask_ = 0;
+                pending_team_wipe_ = true;
+            } else if (pending_combat_.size() < 64) {
                 pending_combat_.push_back(req);
             }
         } else if (ptype == PacketType::EntitySpawn && hdr.payload_len >= sizeof(EntitySpawnPayload)) {

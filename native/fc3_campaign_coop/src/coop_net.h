@@ -127,7 +127,12 @@ public:
     bool consume_cutscene_skip_exec(uint8_t* out_voters = nullptr, uint8_t* out_required = nullptr);
     void get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required) const;
 
-    // Host-authoritative combat, entity lifecycle, and shared world time sync (reliable)
+    // Downed / Revive / Team-Wipe (Host-authoritative, reliable)
+    void set_local_downed(bool downed);
+    void send_revive(uint8_t target_slot);
+    bool is_slot_downed(uint8_t slot) const;
+    bool consume_revive_received();
+    bool consume_team_wipe();
     void send_action_req(uint8_t kind, uint64_t target_net_id, float value);
     void broadcast_entity_death(uint64_t target_net_id, uint8_t killer_slot);
     void broadcast_entity_spawn(const EntitySpawnPayload& sp);
@@ -221,6 +226,10 @@ private:
     bool cutscene_skip_pending_ = false;
     uint8_t cutscene_skip_voters_ = 0;
     uint8_t cutscene_skip_required_ = 0;
+
+    uint8_t downed_mask_ = 0;
+    bool pending_revive_received_ = false;
+    bool pending_team_wipe_ = false;
 
     std::vector<ActionReqPayload> pending_combat_;
     std::vector<EntitySpawnPayload> pending_spawns_;

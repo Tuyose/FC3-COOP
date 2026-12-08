@@ -166,7 +166,7 @@ struct CutsceneSkipExecPayload {
 };
 
 struct ActionReqPayload {
-    uint8_t kind;            // 1 = Damage, 2 = Kill, 3 = Heal, 4 = Interact
+    uint8_t kind;            // 1=Damage, 2=Kill, 3=Heal, 4=Interact, 5=Downed(val=1/0), 6=Revive(target=slot), 7=TeamWipe
     uint8_t instigator_slot;
     uint64_t target_net_id;
     float value;
