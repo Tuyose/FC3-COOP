@@ -384,6 +384,82 @@ void test_combat_death_and_world_time_sync() {
     host.stop();
 }
 
+void test_rejoin_catchup_and_4p_stress() {
+    constexpr uint16_t kTestPort5 = 47957;
+
+    fc3coop::Config host_cfg;
+    host_cfg.is_host = true;
+    host_cfg.host_ip = "127.0.0.1";
+    host_cfg.sync_port = kTestPort5;
+    host_cfg.max_players = 4;
+    host_cfg.player_name = "HostJason";
+
+    fc3coop::CoopNet host;
+    CHECK(host.start(host_cfg));
+
+    // Host establishes world time, mission state, outpost progress, and an already-dead enemy BEFORE late joiner arrives
+    host.publish_world_time(19, 45, 30);
+    fc3coop::MissionStatePayload ms{0xA1B2C3D4u, 0x00000002u, 2};
+    host.broadcast_mission(ms);
+    fc3coop::WorldProgressPayload wp{1, 0xDEADBEEFu, 1};
+    host.broadcast_world_progress(wp);
+    constexpr uint64_t kDeadEnemyId = 13081874663062799999ULL;
+    host.broadcast_entity_death(kDeadEnemyId, 0);
+
+    // Late joiner connects mid-game and MUST automatically receive catch-up burst
+    fc3coop::Config late_cfg = host_cfg;
+    late_cfg.is_host = false;
+    late_cfg.player_name = "LateJoiner";
+    fc3coop::CoopNet late;
+    std::atomic<bool> got_mission{false};
+    std::atomic<bool> got_progress{false};
+    late.set_callback([&](const fc3coop::PacketHeader& hdr, const uint8_t*, size_t) {
+        if (static_cast<fc3coop::PacketType>(hdr.type) == fc3coop::PacketType::MissionState) got_mission.store(true);
+        if (static_cast<fc3coop::PacketType>(hdr.type) == fc3coop::PacketType::WorldProgress) got_progress.store(true);
+    });
+    CHECK(late.start(late_cfg));
+    CHECK(wait_until([&]() { return late.is_connected(); }));
+
+    fc3coop::WorldTimePayload wt{};
+    fc3coop::ActionReqPayload dead_ev{};
+    CHECK(wait_until([&]() { return late.consume_world_time(wt); }));
+    CHECK(wait_until([&]() { return late.consume_combat_event(dead_ev); }));
+    CHECK(wait_until([&]() { return got_mission.load() && got_progress.load(); }));
+    CHECK(wt.hour == 19 && wt.minute == 45 && wt.second == 30);
+    CHECK(dead_ev.kind == 2 && dead_ev.target_net_id == kDeadEnemyId);
+    std::printf("[PASS] Mid-game rejoin catch-up verified (WorldTime + Mission + Outpost + DeadEntity)\n");
+
+    // 4-player sustained burst stress test (add 2 more guests -> 4 total players, 20 ticks)
+    fc3coop::CoopNet g2, g3;
+    fc3coop::Config g2_cfg = late_cfg; g2_cfg.player_name = "StressP2";
+    fc3coop::Config g3_cfg = late_cfg; g3_cfg.player_name = "StressP3";
+    CHECK(g2.start(g2_cfg));
+    CHECK(g3.start(g3_cfg));
+    CHECK(wait_until([&]() { return host.connected_peer_count() == 4 && g2.is_connected() && g3.is_connected(); }));
+
+    for (int tick = 0; tick < 20; ++tick) {
+        fc3coop::PlayerTransformPayload tf{};
+        tf.flags = fc3coop::PTF_LOADED;
+        tf.engine_frame = static_cast<uint32_t>(tick + 1);
+        tf.pos[0] = 10.0f + tick;
+        host.publish_local_transform(tf);
+        late.publish_local_transform(tf);
+        g2.publish_local_transform(tf);
+        g3.publish_local_transform(tf);
+        Sleep(15);
+    }
+    CHECK(wait_until([&]() {
+        fc3coop::RemotePlayerState s{};
+        return g3.get_player_state(0, s) && near_eq(s.transform.pos[0], 29.0f);
+    }));
+    std::printf("[PASS] 4-player sustained transform burst stress test (20 ticks x 4 peers)\n");
+
+    g3.stop();
+    g2.stop();
+    late.stop();
+    host.stop();
+}
+
 } // namespace
 
 int main() {
@@ -393,6 +469,7 @@ int main() {
     test_version_mismatch_and_loopback();
     test_cutscene_consensus_vote();
     test_combat_death_and_world_time_sync();
+    test_rejoin_catchup_and_4p_stress();
     std::printf("=== ALL NATIVE TESTS PASSED ===\n");
     return 0;
 }

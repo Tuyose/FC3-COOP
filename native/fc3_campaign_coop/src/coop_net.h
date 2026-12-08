@@ -286,6 +286,7 @@ private:
     void send_raw(uint32_t ip, uint16_t port, PacketType type, const void* payload, size_t len);
     void send_to_all(PacketType type, const void* payload, size_t len);
     void relay_from_slot(uint8_t origin_slot, PacketType type, const void* payload, size_t len);
+    void send_rejoin_catchup_locked(uint32_t ip, uint16_t port);
     uint8_t connected_real_mask_locked() const;
     bool evaluate_cutscene_consensus_locked(uint32_t seq_id, CutsceneSkipExecPayload& out_exec);
 
@@ -317,6 +318,14 @@ private:
     std::vector<ActionReqPayload> pending_combat_;
     WorldTimePayload pending_world_time_{};
     bool has_pending_world_time_ = false;
+
+    // Host-authoritative session state replayed to mid-game joiners / rejoiners
+    WorldTimePayload host_world_time_{};
+    bool has_host_world_time_ = false;
+    MissionStatePayload host_mission_state_{};
+    bool has_host_mission_state_ = false;
+    std::vector<WorldProgressPayload> host_world_progress_;
+    std::vector<uint64_t> host_dead_entities_;
 };
 
 } // namespace fc3coop

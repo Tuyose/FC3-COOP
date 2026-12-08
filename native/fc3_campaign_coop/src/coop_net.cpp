@@ -83,6 +83,10 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         cutscene_skip_required_ = 0;
         pending_combat_.clear();
         has_pending_world_time_ = false;
+        has_host_world_time_ = false;
+        has_host_mission_state_ = false;
+        host_world_progress_.clear();
+        host_dead_entities_.clear();
         for (size_t i = 0; i < MAX_COOP_PLAYERS; ++i) {
             peers_[i].slot = static_cast<uint8_t>(i);
             peers_[i].archetype_id = static_cast<uint8_t>(i);
@@ -260,11 +264,55 @@ void CoopNet::broadcast_cutscene(const CutscenePayload& cs) {
 }
 
 void CoopNet::broadcast_mission(const MissionStatePayload& ms) {
+    if (cfg_.is_host) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        host_mission_state_ = ms;
+        has_host_mission_state_ = true;
+    }
     send_to_all(PacketType::MissionState, &ms, sizeof(ms));
 }
 
 void CoopNet::broadcast_world_progress(const WorldProgressPayload& wp) {
+    if (cfg_.is_host) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        bool found = false;
+        for (auto& existing : host_world_progress_) {
+            if (existing.kind == wp.kind && existing.item_hash == wp.item_hash) {
+                existing.value = wp.value;
+                found = true;
+                break;
+            }
+        }
+        if (!found && host_world_progress_.size() < 256) {
+            host_world_progress_.push_back(wp);
+        }
+    }
     send_to_all(PacketType::WorldProgress, &wp, sizeof(wp));
+}
+
+void CoopNet::send_rejoin_catchup_locked(uint32_t ip, uint16_t port) {
+    if (!cfg_.is_host || ip == 0 || port == 0) return;
+    if (has_host_world_time_) {
+        send_raw(ip, port, PacketType::WorldTime, &host_world_time_, sizeof(host_world_time_));
+    }
+    if (has_host_mission_state_) {
+        send_raw(ip, port, PacketType::MissionState, &host_mission_state_, sizeof(host_mission_state_));
+    }
+    for (const auto& wp : host_world_progress_) {
+        send_raw(ip, port, PacketType::WorldProgress, &wp, sizeof(wp));
+    }
+    if (player_states_[0].active && (player_states_[0].transform.flags & PTF_LOADED)) {
+        TetherPayload tp{};
+        tp.x = player_states_[0].transform.pos[0];
+        tp.y = player_states_[0].transform.pos[1];
+        tp.z = player_states_[0].transform.pos[2];
+        tp.yaw = player_states_[0].transform.angles[2];
+        send_raw(ip, port, PacketType::TetherPos, &tp, sizeof(tp));
+    }
+    for (uint64_t dead_id : host_dead_entities_) {
+        EntityDeathPayload dp{dead_id, 0};
+        send_raw(ip, port, PacketType::EntityDeath, &dp, sizeof(dp));
+    }
 }
 
 namespace {
@@ -393,6 +441,16 @@ void CoopNet::send_action_req(uint8_t kind, uint64_t target_net_id, float value)
 
 void CoopNet::broadcast_entity_death(uint64_t target_net_id, uint8_t killer_slot) {
     if (!running_.load() || !cfg_.is_host) return;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (host_dead_entities_.size() < 512) {
+            bool seen = false;
+            for (uint64_t id : host_dead_entities_) {
+                if (id == target_net_id) { seen = true; break; }
+            }
+            if (!seen) host_dead_entities_.push_back(target_net_id);
+        }
+    }
     EntityDeathPayload dp{};
     dp.target_net_id = target_net_id;
     dp.killer_slot = killer_slot;
@@ -410,6 +468,11 @@ bool CoopNet::consume_combat_event(ActionReqPayload& out) {
 void CoopNet::publish_world_time(uint8_t hour, uint8_t minute, uint8_t second) {
     if (!running_.load() || !cfg_.is_host) return;
     WorldTimePayload wt{hour, minute, second};
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        host_world_time_ = wt;
+        has_host_world_time_ = true;
+    }
     send_to_all(PacketType::WorldTime, &wt, sizeof(wt));
 }
 
@@ -528,8 +591,10 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             send_raw(from_ip, from_port, PacketType::Welcome, &wp, sizeof(wp));
 
             if (is_new) {
-                log_msg("[CoopNet] Player '%s' joined slot %d (archetype=%u)", peers_[assigned].name, assigned, peers_[assigned].archetype_id);
+                log_msg("[CoopNet] Player '%s' joined slot %d (archetype=%u) -> sending catch-up state",
+                        peers_[assigned].name, assigned, peers_[assigned].archetype_id);
                 broadcast_roster_locked();
+                send_rejoin_catchup_locked(from_ip, from_port);
             }
             return;
         }
@@ -606,7 +671,17 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                 }
             }
             if (req.kind == 2) {
-                // Host-authoritative kill broadcast to all other guests
+                // Host-authoritative kill broadcast + record for late joiners
+                {
+                    std::lock_guard<std::mutex> lock(mtx_);
+                    if (host_dead_entities_.size() < 512) {
+                        bool seen = false;
+                        for (uint64_t id : host_dead_entities_) {
+                            if (id == req.target_net_id) { seen = true; break; }
+                        }
+                        if (!seen) host_dead_entities_.push_back(req.target_net_id);
+                    }
+                }
                 EntityDeathPayload dp{req.target_net_id, req.instigator_slot};
                 relay_from_slot(static_cast<uint8_t>(sender_slot), PacketType::EntityDeath, &dp, sizeof(dp));
                 log_msg("[CoopNet] Guest slot %d killed entity %llu -> relayed EntityDeath to peers.",
