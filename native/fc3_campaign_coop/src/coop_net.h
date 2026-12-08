@@ -33,6 +33,9 @@ enum class PacketType : uint8_t {
     EntitySpawn = 11,
     CutsceneVote = 12,
     CutsceneSkipExec = 13,
+    ActionReq = 14,
+    EntityDeath = 15,
+    WorldTime = 16,
 };
 
 enum class WelcomeStatus : uint8_t {
@@ -138,6 +141,24 @@ struct CutsceneSkipExecPayload {
     uint8_t voters;
     uint8_t required;
 };
+
+struct ActionReqPayload {
+    uint8_t kind;            // 1 = Damage, 2 = Kill, 3 = Heal, 4 = Interact
+    uint8_t instigator_slot;
+    uint64_t target_net_id;
+    float value;
+};
+
+struct EntityDeathPayload {
+    uint64_t target_net_id;
+    uint8_t killer_slot;
+};
+
+struct WorldTimePayload {
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+};
 #pragma pack(pop)
 
 struct PeerInfo {
@@ -238,6 +259,13 @@ public:
     bool consume_cutscene_skip_exec(uint8_t* out_voters = nullptr, uint8_t* out_required = nullptr);
     void get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required) const;
 
+    // Stage 4: Host-authoritative combat, entity death, and shared world time sync
+    void send_action_req(uint8_t kind, uint64_t target_net_id, float value);
+    void broadcast_entity_death(uint64_t target_net_id, uint8_t killer_slot);
+    bool consume_combat_event(ActionReqPayload& out);
+    void publish_world_time(uint8_t hour, uint8_t minute, uint8_t second);
+    bool consume_world_time(WorldTimePayload& out);
+
     // Test helper: send an arbitrary raw packet header+payload (e.g. to test version mismatch handling)
     void send_custom_version_hello(uint16_t fake_proto_ver);
 
@@ -285,6 +313,10 @@ private:
     bool cutscene_skip_pending_ = false;
     uint8_t cutscene_skip_voters_ = 0;
     uint8_t cutscene_skip_required_ = 0;
+
+    std::vector<ActionReqPayload> pending_combat_;
+    WorldTimePayload pending_world_time_{};
+    bool has_pending_world_time_ = false;
 };
 
 } // namespace fc3coop

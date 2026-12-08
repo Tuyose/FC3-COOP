@@ -81,6 +81,8 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         cutscene_skip_pending_ = false;
         cutscene_skip_voters_ = 0;
         cutscene_skip_required_ = 0;
+        pending_combat_.clear();
+        has_pending_world_time_ = false;
         for (size_t i = 0; i < MAX_COOP_PLAYERS; ++i) {
             peers_[i].slot = static_cast<uint8_t>(i);
             peers_[i].archetype_id = static_cast<uint8_t>(i);
@@ -371,6 +373,54 @@ void CoopNet::get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required
     out_required = popcount_u8(req_mask);
 }
 
+void CoopNet::send_action_req(uint8_t kind, uint64_t target_net_id, float value) {
+    if (!running_.load() || target_net_id == 0 || target_net_id == INVALID_ENTITY_ID) return;
+    ActionReqPayload req{};
+    req.kind = kind;
+    req.instigator_slot = local_slot_.load();
+    req.target_net_id = target_net_id;
+    req.value = value;
+    if (cfg_.is_host) {
+        if (kind == 2) {
+            broadcast_entity_death(target_net_id, 0);
+        } else {
+            send_to_all(PacketType::ActionReq, &req, sizeof(req));
+        }
+    } else if (welcome_ok_.load()) {
+        send_to_all(PacketType::ActionReq, &req, sizeof(req));
+    }
+}
+
+void CoopNet::broadcast_entity_death(uint64_t target_net_id, uint8_t killer_slot) {
+    if (!running_.load() || !cfg_.is_host) return;
+    EntityDeathPayload dp{};
+    dp.target_net_id = target_net_id;
+    dp.killer_slot = killer_slot;
+    send_to_all(PacketType::EntityDeath, &dp, sizeof(dp));
+}
+
+bool CoopNet::consume_combat_event(ActionReqPayload& out) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (pending_combat_.empty()) return false;
+    out = pending_combat_.front();
+    pending_combat_.erase(pending_combat_.begin());
+    return true;
+}
+
+void CoopNet::publish_world_time(uint8_t hour, uint8_t minute, uint8_t second) {
+    if (!running_.load() || !cfg_.is_host) return;
+    WorldTimePayload wt{hour, minute, second};
+    send_to_all(PacketType::WorldTime, &wt, sizeof(wt));
+}
+
+bool CoopNet::consume_world_time(WorldTimePayload& out) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!has_pending_world_time_) return false;
+    has_pending_world_time_ = false;
+    out = pending_world_time_;
+    return true;
+}
+
 void CoopNet::send_custom_version_hello(uint16_t fake_proto_ver) {
     HelloPayload hp{};
     hp.client_proto_ver = fake_proto_ver;
@@ -545,6 +595,25 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                 log_msg("[CoopNet] Slot %d voted to skip cutscene (%u/%u voted; waiting for other players).",
                         sender_slot, voted, required);
             }
+        } else if (ptype == PacketType::ActionReq && hdr.payload_len >= sizeof(ActionReqPayload)) {
+            ActionReqPayload req{};
+            std::memcpy(&req, payload, sizeof(req));
+            req.instigator_slot = static_cast<uint8_t>(sender_slot);
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (pending_combat_.size() < 64) {
+                    pending_combat_.push_back(req);
+                }
+            }
+            if (req.kind == 2) {
+                // Host-authoritative kill broadcast to all other guests
+                EntityDeathPayload dp{req.target_net_id, req.instigator_slot};
+                relay_from_slot(static_cast<uint8_t>(sender_slot), PacketType::EntityDeath, &dp, sizeof(dp));
+                log_msg("[CoopNet] Guest slot %d killed entity %llu -> relayed EntityDeath to peers.",
+                        sender_slot, static_cast<unsigned long long>(req.target_net_id));
+            } else {
+                relay_from_slot(static_cast<uint8_t>(sender_slot), PacketType::ActionReq, &req, sizeof(req));
+            }
         }
         hdr.sender_slot = static_cast<uint8_t>(sender_slot);
     } else {
@@ -622,6 +691,31 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             }
             log_msg("[CoopNet] Received consensus CutsceneSkipExec (%u/%u players voted).",
                     exec.voters, exec.required);
+        } else if (ptype == PacketType::ActionReq && hdr.payload_len >= sizeof(ActionReqPayload)) {
+            ActionReqPayload req{};
+            std::memcpy(&req, payload, sizeof(req));
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (pending_combat_.size() < 64) {
+                pending_combat_.push_back(req);
+            }
+        } else if (ptype == PacketType::EntityDeath && hdr.payload_len >= sizeof(EntityDeathPayload)) {
+            EntityDeathPayload dp{};
+            std::memcpy(&dp, payload, sizeof(dp));
+            ActionReqPayload synthetic{};
+            synthetic.kind = 2; // Authoritative Kill
+            synthetic.instigator_slot = dp.killer_slot;
+            synthetic.target_net_id = dp.target_net_id;
+            synthetic.value = 100000.0f;
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (pending_combat_.size() < 64) {
+                pending_combat_.push_back(synthetic);
+            }
+        } else if (ptype == PacketType::WorldTime && hdr.payload_len >= sizeof(WorldTimePayload)) {
+            WorldTimePayload wt{};
+            std::memcpy(&wt, payload, sizeof(wt));
+            std::lock_guard<std::mutex> lock(mtx_);
+            pending_world_time_ = wt;
+            has_pending_world_time_ = true;
         }
     }
 

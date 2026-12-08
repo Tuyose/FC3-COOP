@@ -336,6 +336,54 @@ void test_cutscene_consensus_vote() {
     host.stop();
 }
 
+void test_combat_death_and_world_time_sync() {
+    constexpr uint16_t kTestPort4 = 47956;
+
+    fc3coop::Config host_cfg;
+    host_cfg.is_host = true;
+    host_cfg.host_ip = "127.0.0.1";
+    host_cfg.sync_port = kTestPort4;
+    host_cfg.max_players = 4;
+    host_cfg.player_name = "HostJason";
+
+    fc3coop::CoopNet host;
+    CHECK(host.start(host_cfg));
+
+    fc3coop::Config g1_cfg = host_cfg; g1_cfg.is_host = false; g1_cfg.player_name = "Guest1";
+    fc3coop::Config g2_cfg = host_cfg; g2_cfg.is_host = false; g2_cfg.player_name = "Guest2";
+    fc3coop::CoopNet g1, g2;
+    CHECK(g1.start(g1_cfg));
+    CHECK(g2.start(g2_cfg));
+
+    CHECK(wait_until([&]() {
+        return host.connected_peer_count() == 3 && g1.is_connected() && g2.is_connected();
+    }));
+
+    // 1. Guest 1 kills baked 64-bit enemy -> Host receives ActionReq(kill) AND Guest 2 receives EntityDeath!
+    constexpr uint64_t kEnemyId = 13081874663062724864ULL;
+    g1.send_action_req(2, kEnemyId, 100000.0f);
+
+    fc3coop::ActionReqPayload host_ev{}, g2_ev{};
+    CHECK(wait_until([&]() { return host.consume_combat_event(host_ev); }));
+    CHECK(wait_until([&]() { return g2.consume_combat_event(g2_ev); }));
+    CHECK(host_ev.kind == 2 && host_ev.target_net_id == kEnemyId);
+    CHECK(g2_ev.kind == 2 && g2_ev.target_net_id == kEnemyId);
+    std::printf("[PASS] Host-authoritative 64-bit combat kill relay (Guest1 -> Host -> Guest2)\n");
+
+    // 2. Host publishes WorldTime(14, 35, 12) -> both guests receive exact time-of-day
+    host.publish_world_time(14, 35, 12);
+    fc3coop::WorldTimePayload wt1{}, wt2{};
+    CHECK(wait_until([&]() { return g1.consume_world_time(wt1); }));
+    CHECK(wait_until([&]() { return g2.consume_world_time(wt2); }));
+    CHECK(wt1.hour == 14 && wt1.minute == 35 && wt1.second == 12);
+    CHECK(wt2.hour == 14 && wt2.minute == 35 && wt2.second == 12);
+    std::printf("[PASS] Shared WorldTime sync (Host 14:35:12 -> all guests)\n");
+
+    g2.stop();
+    g1.stop();
+    host.stop();
+}
+
 } // namespace
 
 int main() {
@@ -344,6 +392,7 @@ int main() {
     test_four_player_handshake_and_relay();
     test_version_mismatch_and_loopback();
     test_cutscene_consensus_vote();
+    test_combat_death_and_world_time_sync();
     std::printf("=== ALL NATIVE TESTS PASSED ===\n");
     return 0;
 }

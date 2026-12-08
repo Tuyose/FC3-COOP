@@ -441,6 +441,20 @@ function FC3Coop_PublishLocal(player)
     DoConsoleCommand("__coop:local_state:" .. tostring(st) .. ":" .. tostring(fl));
 end;
 
+function FC3Coop_SyncTime()
+    if (FC3CoopRT.ticks % 300 ~= 10 or GetTimeOfDay == nil or SetTimeOfDay == nil) then return; end;
+    local ok, t = pcall(GetTimeOfDay);
+    if (not ok or type(t) ~= "table") then return; end;
+    local ch, cm, cs = math.floor(t[1] or 0), math.floor(t[2] or 0), math.floor(t[3] or 0);
+    local want, h, m, s = DoConsoleCommand("__coop:sync_time:" .. ch .. ":" .. cm .. ":" .. cs);
+    if (want and h ~= nil and m ~= nil) then
+        local diff = math.abs((h * 60 + m) - (ch * 60 + cm));
+        if (diff > 2 and diff < 1438) then
+            pcall(function() SetTimeOfDay(h, m, s or 0); end);
+        end;
+    end;
+end;
+
 function FC3Coop_Tick()
     local s = FC3CoopRT;
     s.ticks = s.ticks + 1;
@@ -455,6 +469,7 @@ function FC3Coop_Tick()
     s.py = CAPI_Entity.GetEntityPosition(player, 1);
     s.pz = CAPI_Entity.GetEntityPosition(player, 2);
     FC3Coop_PublishLocal(player);
+    FC3Coop_SyncTime();
     local _, _, _, radius = DoConsoleCommand("__coop:info");
     radius = radius or 110;
     s.maxDistSq = radius * radius;
@@ -862,6 +877,54 @@ int EngineBridge::on_lua_console_command(void* L) {
         lua_push_float(L, peers);
         lua_push_float(L, cfg_.tether_radius_m);
         return 4;
+    }
+
+    if (std::strncmp(sub, "sync_time:", 10) == 0 && net_) {
+        int h = 0, m = 0, s = 0;
+        if (std::sscanf(sub + 10, "%d:%d:%d", &h, &m, &s) == 3) {
+            if (net_->is_host()) {
+                net_->publish_world_time(
+                    static_cast<uint8_t>(h & 0xFF),
+                    static_cast<uint8_t>(m & 0xFF),
+                    static_cast<uint8_t>(s & 0xFF));
+                lua_push_bool(L, false);
+                return 1;
+            }
+            WorldTimePayload wt{};
+            if (net_->consume_world_time(wt)) {
+                lua_push_bool(L, true);
+                lua_push_float(L, static_cast<float>(wt.hour));
+                lua_push_float(L, static_cast<float>(wt.minute));
+                lua_push_float(L, static_cast<float>(wt.second));
+                return 4;
+            }
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "report_kill:", 12) == 0 && net_) {
+        const unsigned long long local_id = std::strtoull(sub + 12, nullptr, 10);
+        const uint64_t net_id = net_->entity_ids().to_net(local_id);
+        net_->send_action_req(2, net_id, 100000.0f);
+        lua_push_bool(L, true);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "pop_combat") == 0 && net_ && fn_lua_pushstring_esi_) {
+        ActionReqPayload ev{};
+        if (net_->consume_combat_event(ev)) {
+            const uint64_t local_id = net_->entity_ids().to_local(ev.target_net_id);
+            char id_str[32] = {};
+            std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(local_id));
+            lua_push_bool(L, true);
+            lua_push_float(L, static_cast<float>(ev.kind));
+            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            lua_push_float(L, ev.value);
+            return 4;
+        }
+        lua_push_bool(L, false);
+        return 1;
     }
 
     if (std::strncmp(sub, "local_state:", 12) == 0) {
