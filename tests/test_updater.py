@@ -19,6 +19,9 @@ class UpdaterTest(unittest.TestCase):
     def test_version_comparison(self):
         self.assertTrue(fc3_updater.is_newer("v0.2.1", "0.2.0"))
         self.assertTrue(fc3_updater.is_newer("1.0.0", "0.9.9"))
+        self.assertTrue(fc3_updater.is_newer("v2.0.0", "2.0.0-rc2"))
+        self.assertTrue(fc3_updater.is_newer("v2.0.0-rc2", "2.0.0-rc1"))
+        self.assertFalse(fc3_updater.is_newer("v2.0.0-rc2", "2.0.0"))
         self.assertFalse(fc3_updater.is_newer("v0.2.0", "0.2.0"))
         self.assertFalse(fc3_updater.is_newer("v0.1.9", "0.2.0"))
 

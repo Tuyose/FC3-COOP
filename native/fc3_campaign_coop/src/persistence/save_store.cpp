@@ -286,7 +286,11 @@ bool SaveStore::save_profile(const std::wstring& path, const PersonalProfileData
 
 bool SaveStore::load_profile(const std::wstring& path, PersonalProfileData& out) {
     std::string text;
-    if (!read_file_text(path, text)) return false;
+    if (!read_file_text(path, text) || text.find("\"player_name\"") == std::string::npos) {
+        if (!read_file_text(path + L".bak", text) || text.find("\"player_name\"") == std::string::npos) {
+            return false;
+        }
+    }
     PersonalProfileData p{};
     parse_u32(text, "format_version", p.format_version);
     parse_string(text, "player_name", p.player_name);

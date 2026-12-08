@@ -629,6 +629,66 @@ void test_rejoin_catchup_and_4p_stress() {
     host.stop();
 }
 
+void test_world_entity_and_revive_system() {
+    constexpr uint16_t kTestPort6 = 47958;
+
+    fc3coop::Config host_cfg;
+    host_cfg.is_host = true;
+    host_cfg.host_ip = "127.0.0.1";
+    host_cfg.sync_port = kTestPort6;
+    host_cfg.max_players = 4;
+    host_cfg.player_name = "HostP1";
+
+    fc3coop::CoopNet host;
+    CHECK(host.start(host_cfg));
+
+    fc3coop::Config g1_cfg = host_cfg;
+    g1_cfg.is_host = false;
+    g1_cfg.player_name = "GuestP2";
+    fc3coop::CoopNet g1;
+    CHECK(g1.start(g1_cfg));
+
+    CHECK(wait_until([&]() {
+        return host.connected_peer_count() == 2 && g1.is_connected();
+    }));
+
+    // 1. Reliable WorldEntityState (Door + Outpost Alarm) Host -> Guest
+    fc3coop::WorldEntityStatePayload door{};
+    door.entity_id = 0x1122334455667788ULL;
+    door.kind = fc3coop::WEK_DOOR;
+    door.state = 1;
+    door.pos[0] = 10.0f; door.pos[1] = 20.0f; door.pos[2] = 30.0f;
+    door.angles[2] = 85.0f;
+    host.broadcast_world_entity_state(door);
+
+    fc3coop::WorldEntityStatePayload rx_we{};
+    CHECK(wait_until([&]() { return g1.consume_world_entity_state(rx_we); }));
+    CHECK(rx_we.entity_id == door.entity_id && rx_we.kind == fc3coop::WEK_DOOR && near_eq(rx_we.angles[2], 85.0f));
+    std::printf("[PASS] Reliable WorldEntityState (doors & alarms) Host -> Guest sync verified\n");
+
+    // 2. Downed -> Revive -> Team-Wipe (Both Downed)
+    g1.set_local_downed(true);
+    CHECK(wait_until([&]() { return host.is_slot_downed(g1.local_slot()); }));
+    CHECK(!host.consume_team_wipe());
+    CHECK(!g1.consume_team_wipe());
+
+    // Host revives Guest
+    host.send_revive(g1.local_slot());
+    CHECK(wait_until([&]() { return g1.consume_revive_received(); }));
+    CHECK(!host.is_slot_downed(g1.local_slot()));
+
+    // Now BOTH Host and Guest get downed -> Host must trigger TeamWipe on both!
+    g1.set_local_downed(true);
+    CHECK(wait_until([&]() { return host.is_slot_downed(g1.local_slot()); }));
+    host.set_local_downed(true);
+    CHECK(host.consume_team_wipe());
+    CHECK(wait_until([&]() { return g1.consume_team_wipe(); }));
+    std::printf("[PASS] Cooperative Downed -> Revive -> Both-Downed TeamWipe respawn verified\n");
+
+    g1.stop();
+    host.stop();
+}
+
 } // namespace
 
 int main() {
@@ -642,6 +702,7 @@ int main() {
     test_cutscene_consensus_vote();
     test_combat_death_and_world_time_sync();
     test_rejoin_catchup_and_4p_stress();
+    test_world_entity_and_revive_system();
     std::printf("=== ALL NATIVE TESTS PASSED ===\n");
     return 0;
 }

@@ -54,6 +54,9 @@ void Director::start(const Config& cfg, CoopNet* net) {
 
 void Director::stop() {
     if (!running_.exchange(false)) return;
+    if (net_) {
+        net_->set_callback(nullptr);
+    }
     if (thread_.joinable()) {
         thread_.join();
     }
@@ -175,6 +178,14 @@ void Director::save_personal_profile() const {
     }
 
     if (save_camp && net_) {
+        RemotePlayerState host_st{};
+        if (net_->get_player_state(0, host_st) && (host_st.transform.flags & PTF_LOADED)) {
+            camp.has_host_pos = true;
+            camp.host_pos[0] = host_st.transform.pos[0];
+            camp.host_pos[1] = host_st.transform.pos[1];
+            camp.host_pos[2] = host_st.transform.pos[2];
+            camp.host_pos[3] = host_st.transform.angles[2];
+        }
         std::vector<uint32_t> net_items;
         std::vector<uint64_t> net_dead;
         WorldTimePayload wt{};

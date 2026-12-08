@@ -1,4 +1,4 @@
-# Far Cry 3 — Campaign Co-op 2.0 (`v2.0.0-rc2`)
+# Far Cry 3 — Campaign Co-op 2.0 (`v2.0.0`)
 
 Host-authoritative **Campaign Co-op 2.0** for the original **Far Cry 3** solo campaign (`fc3_main`, Patch 1.06, DX9 & DX11) — 2-player-first cooperative campaign architecture (wire-ready up to 4 players), packaged as a single self-updating Windows app.
 
@@ -9,13 +9,17 @@ Host-authoritative **Campaign Co-op 2.0** for the original **Far Cry 3** solo ca
 4. Choose **Host** (share your Radmin VPN / Tailscale / LAN IP) or **Join a friend** (enter the Host's IP), allow UDP port `47353`, and click **Launch Far Cry 3**.
 5. Future updates download and apply automatically via **Check for Updates → Download & Restart** (SHA-256 verified against `SHA256SUMS.txt`).
 
-### In-Game Hotkeys
+### 1-PC Two-Instance Playtesting
+- Double-click **`Launch_2_Instances.bat`** to launch Host + Guest side-by-side on a single PC (`FC3_COOP_MULTI_INSTANCE=1` mutex isolation, automatic window tiling, separate logs `fc3_coop_p1.log` / `fc3_coop_p2.log`).
+
+### In-Game Controls & Hotkeys
 | Key | Action |
 |---|---|
+| Hold `E` or `F6` *(2.5 s within 3.5 m)* | Revive a knocked/downed teammate (45 s bleedout; if all players are downed, everyone respawns normally) |
 | `F7` | Quick-save shared `campaign_save.json` & personal profile |
 | `F8` *(configurable)* | Vote to skip cutscene (keybind-only; requires **all** connected players to vote) |
 | `F9` | Guests: teleport beside Host |
-| `F10` | Write connection, slot, peer count & vote status to `bin\fc3_coop.log` |
+| `F10` | Write connection, slot, peer count, RTT/loss & vote status to `bin\fc3_coop.log` |
 
 ## Architecture
 - `native/fc3_campaign_coop/` — 32-bit x86 `dinput8.dll` proxy (vendored MinHook, zero external build dependencies):

@@ -67,11 +67,12 @@ def main() -> None:
     notes = args.notes or (
         f"## Far Cry 3 Campaign Co-op {args.tag}\n\n"
         "### What's inside `FC3_Campaign_Coop.exe`\n"
-        "- **All-in-one Windows GUI** (no Python or .NET required) with bundled 32-bit `dinput8.dll` and diagnostic report tool\n"
-        "- **Automatic GitHub Releases updater** with SHA-256 verification\n"
-        "- **Stage 1 Live 4-Player Visibility & F9 Teleport:** Direct Dunia 2 Lua 5.1 VM runtime refactored to <= 6 locals/function (fixes `rc=3` register cap)\n"
-        "- **Stage 2 Keybind-Only All-Players Consensus Cutscene Skip:** Default `F8` (configurable in GUI/`fc3_coop.ini`), never auto-skips, requires all connected players to vote; Quick-Save moved to `F7`\n"
-        "- **4 GB Crash Fix + Automatic Save & File Backups** with 1-click Restore Originals\n"
+        "- **All-in-one Windows GUI** (no Python or .NET required) with bundled 32-bit `dinput8.dll`, UDP Host reachability probe, live telemetry, and diagnostic report tool\n"
+        "- **Automatic GitHub Releases updater** with SHA-256 verification and proper SemVer pre-release upgrade support\n"
+        "- **Protocol v3 Dual-Channel Transport:** 30 Hz unreliable sequenced transforms with monotonic `SnapshotBuffer` interpolation + selective-ACK reliable delivery with RTT/jitter/loss telemetry\n"
+        "- **Host-Authoritative World Synchronization:** Shared 6-DOF vehicles + vehicle seating, nearby NPC/animal snapshots + global kill sync, doors & outpost alarms, weapons & gunfire, mission layer sync, world time, and consensus cutscene skip (`F8`)\n"
+        "- **Cooperative Downed / Revive System:** Getting knocked intercepts death while a teammate is alive; hold `E` or `F6` within `3.5 m` for `2.5 s` to revive; if all players are downed (or 45 s bleedout expires), everyone triggers Far Cry 3's normal death & respawn\n"
+        "- **Atomic Checksummed Saves (`F7`), F9 Teleport-to-Host, F10 Status, 4 GB Crash Fix, and 1-PC 2-Instance Playtesting (`Launch_2_Instances.bat`)**\n"
     )
 
     exists = subprocess.run(

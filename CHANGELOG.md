@@ -1,5 +1,22 @@
 # Changelog — Far Cry 3 Campaign Co-op
 
+## v2.0.0 (Host-Authoritative World Sync + Downed/Revive + 2-Instance Playtesting + Stability Overhaul) — 2026-12-09
+- **Critical `dlmalloc` Heap-Corruption Fix (`engine_bridge.cpp`):** Saved `L->top` as a byte offset relative to `L->stack` (`L + 0x20`) across `luaD_pcall` / `luaD_protectedparser` and guarded `L->stack_last`, completely eliminating the post-spawn `FC3.dll + 0x01775B97` crash when `SpawnEntityFromArchetype` grows the Lua stack. Added game-thread affinity + atomic re-entrancy guard on `CTimer::Update`.
+- **Host-Authoritative World Synchronization (`protocol.h`, `coop_net.h/.cpp`, `engine_bridge.cpp`):**
+  - **Vehicles:** Full 6-DOF `(pos + pitch/roll/yaw)` sync at 30 Hz (active driven vehicle) + 10 Hz (nearby Host vehicles), multi-vehicle deduped queue, spatial fallback matching for dynamic cars, and remote player seating (`CAPI_Vehicle.VehicleUseTakeSeat` / `VehicleUseExit`).
+  - **NPCs & Global Kills:** Host world scanner (`GetEntitiesStartsWith("")` + `GetEntityIdType`) broadcasts up to 16 nearby NPCs/animals at 10 Hz (`NpcSnapshot`); global `RegisterGenericCallback` on `"Die"` syncs enemy kills from both Host and Guests.
+  - **Weapons, Shooting & Locomotion:** Remote companions equip an AK-74M (`SpawnWeapon`/`AddWeapon`/`DrawWeapon`), fire live shots via verified 1-arg `CAPI_Pawn.ShotWeapon` + `CAPI_Weapon.StartShooting`/`StopShooting`, and sync stance/sprint/speed PMS.
+  - **Doors & Outpost Alarms (`PacketType::WorldEntityState`, Reliable):** Host monitors nearby doors (`> 4°` angle delta) and global alarm events (`Alarm_*`), syncing them reliably to Guests.
+- **Cooperative Downed / Revive / Team-Wipe System (`coop_net.h/.cpp`, `engine_bridge.cpp`):**
+  - Intercepts lethal damage via `CCounterEvent` while at least one teammate is alive (crouch crawl, weapons disabled, 45 s bleedout).
+  - Teammates hold `E` or `F6` within `3.5 m` for `2.5 s` to revive at 60 HP.
+  - If all connected players are downed (Team Wipe) or bleedout expires, Host triggers normal Far Cry 3 death & checkpoint respawn for everyone.
+- **1-PC 2-Instance Playtesting (`main.cpp`, `Launch_2_Instances.bat`, `tools/launch_two_instances.py`):**
+  - Opt-in `FC3_COOP_MULTI_INSTANCE=1` mutex isolation (`CreateMutexA/W`, `OpenMutexA/W`) + automatic side-by-side window tiling and per-instance logs.
+- **Full Code Audit & Polish:**
+  - Fixed SemVer pre-release upgrade comparison in `tools/fc3_updater.py` (`2.0.0 > 2.0.0-rc2`), Host `WorldProgress` relay, `Director`/`CoopNet` shutdown ordering, Host position persistence in `campaign_save.json`, `SaveStore::load_profile()` `.bak` recovery, `CrashBreadcrumb` RTT/loss persistence, GUI UDP probe `WelcomeStatus` check, thread-safe `player2_controller.py`, and `make_friend_package.py` `fc3_updater.py` bundling.
+  - Verified: **20/20 native 32-bit C++ tests PASS**, **21/21 Python tests PASS**, live DX9 & DX11 boot, and live 2-instance 1-PC crash-free playtest.
+
 ## v2.0.0-rc2 (Live DX11 Verified + NpcSnapshot Runtime Sync + PMS Jump/Sprint + Standalone .exe) — 2026-12-08
 - **Live DX11 (`farcry3_d3d11.exe` / `FC3_d3d11.dll`) Verified:** Booted live DX11 executable, verified all `FC3_d3d11.dll` hooks, completed Protocol v3 handshake + clean `Disconnect` (15 ms) with zero crashes.
 - **Host-Authoritative AI Snapshot Runtime Wiring (`coop_net.h/.cpp`, `engine_bridge.cpp`):** Added `consume_npc_entry`, `__coop:pop_npc`, and `FC3Coop_ApplyNpc()` on Guests.

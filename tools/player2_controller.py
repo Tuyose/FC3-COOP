@@ -149,7 +149,6 @@ class Player2App(tk.Tk):
             now = time.time()
             if self.slot is not None and last_rx > 0.0 and (now - last_rx) > 4.0:
                 self.slot = None
-                self.status_var.set("Host restarted/lost - reconnecting...")
             if self.slot is None:
                 if now - last_hb >= 0.5:
                     last_hb = now
@@ -195,6 +194,8 @@ class Player2App(tk.Tk):
     def _update_labels(self):
         if self.slot is not None:
             self.status_var.set(f"Connected to Host! (Player 2 = Slot {self.slot})")
+        else:
+            self.status_var.set("Waiting for Host (127.0.0.1:47353)...")
         if self.pos is not None:
             self.pos_var.set(f"P2 Pos: ({self.pos[0]:.1f}, {self.pos[1]:.1f}, {self.pos[2]:.1f})")
         self.stance_var.set("Stance: Crouch" if self.stance else "Stance: Stand")
@@ -203,6 +204,11 @@ class Player2App(tk.Tk):
 
     def _on_close(self):
         self.running = False
+        if self.slot is not None:
+            try:
+                self._send_pkt(17, self.slot, struct.pack("<BB", self.slot, 0))
+            except OSError:
+                pass
         try:
             self.sock.close()
         except OSError:

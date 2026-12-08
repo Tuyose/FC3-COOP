@@ -279,8 +279,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
                 g_init_thread = nullptr;
             }
             g_bridge.shutdown();
-            g_director.stop();
             g_net.stop();
+            g_director.stop();
             MH_Uninitialize();
             if (g_real_dinput8) {
                 FreeLibrary(g_real_dinput8);

@@ -61,6 +61,8 @@ private:
     uint8_t local_extra_flags_ = 0;
     uint64_t last_net_send_ms_ = 0;
     uint64_t last_diag_log_ms_ = 0;
+    float last_rtt_ms_ = 0.0f;
+    float last_loss_pct_ = 0.0f;
 
     NpcSnapshotPayload npc_batch_{};
     bool last_popped_npc_alive_ = true;

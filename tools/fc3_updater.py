@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-APP_VERSION = "2.0.0-rc2"
+APP_VERSION = "2.0.0"
 GITHUB_REPO = "sockmilk1/FC3-Campaign-Coop"
 EXE_ASSET_NAME = "FC3_Campaign_Coop.exe"
 CHECKSUM_ASSET_NAME = "SHA256SUMS.txt"
@@ -35,19 +35,35 @@ class UpdateInfo:
     is_update: bool
 
 
-def parse_version(tag: str) -> tuple[int, ...]:
+def parse_version(tag: str) -> tuple[tuple[int, ...], int, tuple[int, ...]]:
+    """Parse SemVer-like tag into (base_nums, release_rank, prerelease_nums).
+
+    Final releases get release_rank=1; pre-releases (-alpha, -beta, -rc) get
+    release_rank=0 so e.g. 2.0.0 > 2.0.0-rc2 > 2.0.0-rc1 > 2.0.0-alpha.5.
+    """
     cleaned = (tag or "").strip().lstrip("vV")
-    parts = [int(m) for m in re.findall(r"\d+", cleaned)]
-    return tuple(parts) if parts else (0,)
+    if "-" in cleaned:
+        base_str, pre_str = cleaned.split("-", 1)
+        rank = 0
+        pre_nums = tuple(int(m) for m in re.findall(r"\d+", pre_str))
+    else:
+        base_str, rank, pre_nums = cleaned, 1, ()
+    base_nums = tuple(int(m) for m in re.findall(r"\d+", base_str)) or (0,)
+    return (base_nums, rank, pre_nums)
 
 
 def is_newer(remote_tag: str, current_version: str = APP_VERSION) -> bool:
-    r = parse_version(remote_tag)
-    c = parse_version(current_version)
-    n = max(len(r), len(c))
-    r_pad = r + (0,) * (n - len(r))
-    c_pad = c + (0,) * (n - len(c))
-    return r_pad > c_pad
+    r_base, r_rank, r_pre = parse_version(remote_tag)
+    c_base, c_rank, c_pre = parse_version(current_version)
+    n = max(len(r_base), len(c_base))
+    r_b = r_base + (0,) * (n - len(r_base))
+    c_b = c_base + (0,) * (n - len(c_base))
+    if r_b != c_b:
+        return r_b > c_b
+    if r_rank != c_rank:
+        return r_rank > c_rank
+    m = max(len(r_pre), len(c_pre))
+    return (r_pre + (0,) * (m - len(r_pre))) > (c_pre + (0,) * (m - len(c_pre)))
 
 
 def parse_sha256sums(text: str, filename: str = EXE_ASSET_NAME) -> str | None:

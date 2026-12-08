@@ -618,6 +618,7 @@ void CoopNet::get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required
 void CoopNet::set_local_downed(bool downed) {
     if (!running_.load()) return;
     const uint8_t my_slot = local_slot_.load();
+    if (!cfg_.is_host && (!welcome_ok_.load() || my_slot >= MAX_COOP_PLAYERS)) return;
     bool trigger_wipe = false;
     {
         std::lock_guard<std::mutex> lock(mtx_);
@@ -914,7 +915,7 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                     }
                     if (assigned < 0) {
                         for (size_t i = 1; i < cfg_.max_players && i < MAX_COOP_PLAYERS; ++i) {
-                            if (!peers_[i].active) {
+                            if (!peers_[i].active || peers_[i].addr_ipv4 == 0) {
                                 assigned = static_cast<int>(i);
                                 break;
                             }
@@ -942,6 +943,8 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                         if (is_new) {
                             peer_channels_[assigned].reset();
                             snapshots_[assigned].clear();
+                            cutscene_vote_mask_ &= static_cast<uint8_t>(~(1u << assigned));
+                            downed_mask_ &= static_cast<uint8_t>(~(1u << assigned));
                         }
                         peers_[assigned].slot = static_cast<uint8_t>(assigned);
                         peers_[assigned].active = true;
@@ -1033,6 +1036,7 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                 peer_channels_[sender_slot].reset();
                 snapshots_[sender_slot].clear();
                 cutscene_vote_mask_ &= static_cast<uint8_t>(~(1u << sender_slot));
+                downed_mask_ &= static_cast<uint8_t>(~(1u << sender_slot));
                 queue_roster_broadcast_locked(now, replies);
             }
             send_datagrams(replies);
@@ -1108,6 +1112,27 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                             peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
                             COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
                             PacketType::VehicleState, PKT_FLAG_NONE, 0, &vs, sizeof(vs), now));
+                    }
+                }
+            }
+            send_datagrams(replies);
+        } else if (ptype == PacketType::WorldProgress && hdr.payload_len >= sizeof(WorldProgressPayload)) {
+            WorldProgressPayload wp{};
+            std::memcpy(&wp, payload, sizeof(wp));
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                bool found = false;
+                for (auto& ex : host_world_progress_) {
+                    if (ex.kind == wp.kind && ex.item_hash == wp.item_hash) { ex.value = wp.value; found = true; break; }
+                }
+                if (!found && host_world_progress_.size() < 256) host_world_progress_.push_back(wp);
+                if (pending_world_progress_.size() < 64) pending_world_progress_.push_back(wp);
+                for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
+                    if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
+                        replies.push_back(build_datagram_locked(
+                            peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
+                            COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
+                            PacketType::WorldProgress, PKT_FLAG_RELIABLE, 0, &wp, sizeof(wp), now));
                     }
                 }
             }
@@ -1313,6 +1338,7 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
                 if (!peers_[i].active) {
                     player_states_[i].active = false;
                     snapshots_[i].clear();
+                    downed_mask_ &= static_cast<uint8_t>(~(1u << i));
                 } else {
                     std::strncpy(player_states_[i].name, peers_[i].name, sizeof(player_states_[i].name) - 1);
                 }
@@ -1505,6 +1531,7 @@ void CoopNet::check_timeouts(uint64_t now) {
                     peer_channels_[i].reset();
                     snapshots_[i].clear();
                     cutscene_vote_mask_ &= static_cast<uint8_t>(~(1u << i));
+                    downed_mask_ &= static_cast<uint8_t>(~(1u << i));
                     changed = true;
                 }
             }
@@ -1516,6 +1543,9 @@ void CoopNet::check_timeouts(uint64_t now) {
                 log_msg("[CoopNet] Lost connection to host; re-entering handshake...");
                 welcome_ok_.store(false);
                 peer_channels_[0].reset();
+                downed_mask_ = 0;
+                pending_revive_received_ = false;
+                pending_team_wipe_ = false;
             }
         }
     }

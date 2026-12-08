@@ -406,11 +406,18 @@ class App(tk.Tk):
                 data, _ = s.recvfrom(512)
                 rtt = (time.monotonic() - t0) * 1000.0
                 if len(data) >= 26 and struct.unpack_from("<I", data, 0)[0] == 0x46433343:
-                    slot = data[25]
-                    disc = struct.pack("<BB", slot, 0)
-                    dhdr = struct.pack("<IHBBBBHHHII", 0x46433343, 3, 17, 0, slot, 0, len(disc), 2, 0, 0, ts_ms)
-                    s.sendto(dhdr + disc, (ip, fc3_setup.DEFAULT_PORT))
-                    msg = f"Host {ip}:{fc3_setup.DEFAULT_PORT} REACHABLE! (RTT={rtt:.1f} ms, Protocol v3 OK)"
+                    wstatus, slot = data[24], data[25]
+                    if wstatus == 0:
+                        disc = struct.pack("<BB", slot, 0)
+                        dhdr = struct.pack("<IHBBBBHHHII", 0x46433343, 3, 17, 0, slot, 0, len(disc), 2, 0, 0, ts_ms)
+                        s.sendto(dhdr + disc, (ip, fc3_setup.DEFAULT_PORT))
+                        msg = f"Host {ip}:{fc3_setup.DEFAULT_PORT} REACHABLE! (RTT={rtt:.1f} ms, Protocol v3 OK)"
+                    elif wstatus == 1:
+                        msg = f"Host {ip} rejected probe: Protocol version mismatch (update both PCs)."
+                    elif wstatus == 2:
+                        msg = f"Host {ip} is REACHABLE (RTT={rtt:.1f} ms), but session is FULL."
+                    else:
+                        msg = f"Host {ip} replied with status={wstatus} (RTT={rtt:.1f} ms)."
                 else:
                     msg = f"Unexpected UDP reply from {ip}:{fc3_setup.DEFAULT_PORT}."
                 s.close()
@@ -481,7 +488,6 @@ class App(tk.Tk):
         ip = self.ip_var.get().strip()
         if not host:
             try:
-                import socket
                 ip = socket.gethostbyname(ip)
             except (OSError, UnicodeError):
                 messagebox.showerror("Host IP", "Enter the host's IP address (for example the Radmin VPN one).")

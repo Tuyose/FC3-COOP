@@ -71,7 +71,7 @@ def build() -> Path:
     if PACKAGE.exists():
         shutil.rmtree(PACKAGE)
     PACKAGE.mkdir(parents=True)
-    for name in ("puppet_proof.py", "bridge.py", "fc3_setup.py", "fc3_coop_gui.pyw"):
+    for name in ("puppet_proof.py", "bridge.py", "fc3_setup.py", "fc3_updater.py", "fc3_coop_gui.pyw"):
         shutil.copy2(ROOT / "tools" / name, PACKAGE / name)
     (PACKAGE / "FC3_Coop.bat").write_text(GUI_BAT, encoding="ascii", newline="\r\n")
     shutil.copy2(NATIVE_DLL, PACKAGE / "dinput8.dll")
