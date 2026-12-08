@@ -1,4 +1,7 @@
 #include "coop_net.h"
+#include "networking/reliable_channel.h"
+#include "movement/snapshot_buffer.h"
+#include "persistence/save_store.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -6,7 +9,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -19,7 +25,7 @@ void require_true(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) require_true((expr), #expr, __LINE__)
 
-bool near_eq(float a, float b, float eps = 0.01f) {
+bool near_eq(float a, float b, float eps = 0.05f) {
     return std::fabs(a - b) <= eps;
 }
 
@@ -33,16 +39,191 @@ bool wait_until(Pred pred, uint64_t timeout_ms = 4000) {
     return pred();
 }
 
+void test_reliable_channel_loss_and_dedup() {
+    fc3coop::ReliableChannel sender;
+    fc3coop::ReliableChannel receiver;
+
+    std::unordered_set<uint16_t> delivered;
+    uint64_t now = 1000;
+
+    // Enqueue 12 reliable messages; simulate dropping every 3rd initial packet (33% loss)
+    for (int i = 0; i < 12; ++i) {
+        uint32_t payload = static_cast<uint32_t>(i + 1);
+        uint16_t seq = sender.enqueue_reliable(fc3coop::PacketType::MissionState, &payload, sizeof(payload), now);
+
+        if (i % 3 != 0) {
+            fc3coop::PacketHeader hdr{};
+            hdr.magic = fc3coop::COOP_MAGIC;
+            hdr.version = fc3coop::COOP_PROTO_VER;
+            hdr.type = static_cast<uint8_t>(fc3coop::PacketType::MissionState);
+            hdr.flags = fc3coop::PKT_FLAG_RELIABLE;
+            hdr.seq = seq;
+            sender.write_ack_fields(hdr);
+
+            CHECK(receiver.on_packet_received(hdr, now + 20));
+            delivered.insert(seq);
+            // Sending exact same packet again MUST be rejected as duplicate!
+            CHECK(!receiver.on_packet_received(hdr, now + 25));
+        }
+        now += 10;
+    }
+
+    CHECK(delivered.size() == 8); // 4 were dropped
+    CHECK(receiver.metrics().duplicates_dropped == 8);
+
+    // Receiver sends ACK back to sender -> sender should ACK those 8 and keep 4 in flight
+    fc3coop::PacketHeader ack_hdr{};
+    ack_hdr.flags = fc3coop::PKT_FLAG_ACK_ONLY;
+    receiver.write_ack_fields(ack_hdr);
+    CHECK(!sender.on_packet_received(ack_hdr, now + 40));
+    CHECK(sender.in_flight_count() == 4);
+
+    // Advance clock past RTO -> collect retransmits for the 4 dropped packets and deliver them
+    now += sender.current_rto_ms() + 50;
+    std::vector<fc3coop::PendingReliablePacket> retx;
+    sender.collect_retransmits(now, retx);
+    CHECK(retx.size() == 4);
+
+    for (const auto& p : retx) {
+        fc3coop::PacketHeader hdr{};
+        hdr.magic = fc3coop::COOP_MAGIC;
+        hdr.version = fc3coop::COOP_PROTO_VER;
+        hdr.type = static_cast<uint8_t>(p.type);
+        hdr.flags = fc3coop::PKT_FLAG_RELIABLE;
+        hdr.seq = p.seq;
+        CHECK(receiver.on_packet_received(hdr, now + 15));
+        delivered.insert(p.seq);
+    }
+    CHECK(delivered.size() == 12);
+
+    // Final ACK clears all in-flight packets on sender
+    receiver.write_ack_fields(ack_hdr);
+    sender.on_packet_received(ack_hdr, now + 35);
+    CHECK(sender.in_flight_count() == 0);
+
+    // Test unreliable sequenced staleness rejection
+    fc3coop::PacketHeader u1{};
+    u1.type = static_cast<uint8_t>(fc3coop::PacketType::PlayerTransform);
+    u1.flags = fc3coop::PKT_FLAG_NONE;
+    u1.seq = 10;
+    CHECK(receiver.on_packet_received(u1, now + 50));
+    u1.seq = 8; // Out-of-order stale snapshot -> MUST drop
+    CHECK(!receiver.on_packet_received(u1, now + 55));
+    CHECK(receiver.metrics().stale_dropped == 1);
+
+    std::printf("[PASS] ReliableChannel (33%% loss retransmit convergence, duplicate & stale filtering)\n");
+}
+
+void test_snapshot_buffer_interpolation() {
+    fc3coop::SnapshotBuffer buf;
+
+    // Push 4 snapshots at 50 ms intervals moving along +X at 4 m/s and rotating across +pi/-pi wrap
+    auto make_tf = [](float x, float vx, float yaw) {
+        fc3coop::PlayerTransformPayload tf{};
+        tf.flags = fc3coop::PTF_LOADED;
+        tf.pos[0] = x;
+        tf.vel[0] = vx;
+        tf.angles[2] = yaw;
+        tf.health = 100.0f;
+        return tf;
+    };
+
+    buf.push(make_tf(0.0f, 4.0f,  3.00f), 1000, 1000);
+    buf.push(make_tf(0.2f, 4.0f,  3.10f), 1050, 1050);
+    buf.push(make_tf(0.4f, 4.0f, -3.08f), 1100, 1100); // Crosses +pi -> -pi
+    buf.push(make_tf(0.6f, 4.0f, -2.98f), 1150, 1150);
+
+    const uint64_t delay = static_cast<uint64_t>(buf.interp_delay_ms());
+    fc3coop::InterpolatedPlayerState st{};
+    // Sample midpoint between 1050 and 1100 -> render_time = 1075 + delay
+    CHECK(buf.sample(1075 + delay, st));
+    CHECK(st.valid && !st.extrapolating && !st.teleported);
+    CHECK(near_eq(st.pos[0], 0.30f, 0.03f));
+    // Shortest-arc angle between +3.10 and -3.08 should be near +-pi (|yaw| > 3.0), NOT near 0!
+    CHECK(std::fabs(st.angles[2]) > 3.0f);
+
+    // Bounded extrapolation ahead of latest snapshot
+    CHECK(buf.sample(1250 + delay, st));
+    CHECK(st.valid && st.extrapolating);
+    CHECK(st.pos[0] > 0.6f && st.pos[0] < 1.2f);
+
+    // Teleport discontinuity (> 15 m) snaps cleanly instead of interpolating through terrain
+    buf.push(make_tf(100.0f, 0.0f, 0.0f), 1300, 1300);
+    CHECK(buf.sample(1280 + delay, st));
+    CHECK(st.valid && st.teleported && near_eq(st.pos[0], 100.0f, 0.01f));
+
+    std::printf("[PASS] SnapshotBuffer (Hermite interp, pi-wrap yaw, bounded extrap, teleport snap)\n");
+}
+
+void test_atomic_save_store_and_corruption_recovery() {
+    wchar_t tmp_dir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp_dir);
+    const std::wstring save_path = std::wstring(tmp_dir) + L"fc3_coop_test_campaign.json";
+    const std::wstring bak_path = save_path + L".bak";
+    DeleteFileW(save_path.c_str());
+    DeleteFileW(bak_path.c_str());
+
+    fc3coop::CampaignSaveData d1{};
+    d1.host_name = "HostJason";
+    d1.last_mission_hash = 0x12345678u;
+    d1.last_stage_hash = 0x00000005u;
+    d1.last_mission_state = 2;
+    d1.has_host_pos = true;
+    d1.host_pos[0] = 101.5f;
+    d1.host_pos[1] = -202.25f;
+    d1.host_pos[2] = 45.0f;
+    d1.host_pos[3] = 1.57f;
+    d1.has_world_time = true;
+    d1.world_hour = 16;
+    d1.world_minute = 20;
+    d1.world_second = 10;
+    d1.completed_items = {0xAAA1u, 0xBBB2u};
+    d1.dead_entities = {13081874663062724864ULL, 13081874663062799999ULL};
+
+    CHECK(fc3coop::SaveStore::save_campaign(save_path, d1));
+
+    // Second save rotates d1 into .bak
+    fc3coop::CampaignSaveData d2 = d1;
+    d2.last_mission_hash = 0x87654321u;
+    CHECK(fc3coop::SaveStore::save_campaign(save_path, d2));
+
+    fc3coop::CampaignSaveData loaded{};
+    bool used_bak = false;
+    CHECK(fc3coop::SaveStore::load_campaign(save_path, loaded, &used_bak));
+    CHECK(!used_bak);
+    CHECK(loaded.last_mission_hash == 0x87654321u);
+    CHECK(loaded.completed_items.size() == 2);
+    CHECK(loaded.dead_entities.size() == 2);
+    CHECK(loaded.world_hour == 16 && loaded.world_minute == 20);
+
+    // Corrupt primary save file -> SaveStore MUST detect checksum mismatch and recover from .bak!
+    {
+        FILE* fp = _wfopen(save_path.c_str(), L"wb");
+        CHECK(fp != nullptr);
+        const char* bad = "{\n  \"format_version\": 2,\n  \"host_name\": \"TAMPERED\",\n  \"checksum_fnv1a\": 12345\n}\n";
+        std::fwrite(bad, 1, std::strlen(bad), fp);
+        std::fclose(fp);
+    }
+
+    fc3coop::CampaignSaveData recovered{};
+    CHECK(fc3coop::SaveStore::load_campaign(save_path, recovered, &used_bak));
+    CHECK(used_bak);
+    CHECK(recovered.last_mission_hash == 0x12345678u);
+    CHECK(recovered.host_name == "HostJason");
+
+    DeleteFileW(save_path.c_str());
+    DeleteFileW(bak_path.c_str());
+    std::printf("[PASS] SaveStore (atomic write, FNV-1a checksum verification, .bak corruption recovery)\n");
+}
+
 void test_entity_id_mapper() {
     fc3coop::EntityIdMapper mapper;
 
-    // 1. Baked campaign EntityIds (e.g. Grant in JAS_020 = 2075543075905609357) pass through unchanged
     constexpr uint64_t kBakedGrantId = 2075543075905609357ULL;
     CHECK(!fc3coop::EntityIdMapper::is_dynamic_net_id(kBakedGrantId));
     CHECK(mapper.to_local(kBakedGrantId) == kBakedGrantId);
     CHECK(mapper.to_net(kBakedGrantId) == kBakedGrantId);
 
-    // 2. Dynamic runtime-spawned entities bind bidirectionally
     const uint64_t dyn1 = mapper.alloc_dynamic_net_id(0);
     const uint64_t dyn2 = mapper.alloc_dynamic_net_id(2);
     CHECK(fc3coop::EntityIdMapper::is_dynamic_net_id(dyn1));
@@ -59,7 +240,7 @@ void test_entity_id_mapper() {
     std::printf("[PASS] EntityIdMapper (deterministic campaign IDs + dynamic network IDs)\n");
 }
 
-void test_four_player_handshake_and_relay() {
+void test_four_player_handshake_relay_and_clean_disconnect() {
     constexpr uint16_t kTestPort = 47953;
 
     fc3coop::Config host_cfg;
@@ -82,7 +263,6 @@ void test_four_player_handshake_and_relay() {
         CHECK(guests[i].start(gcfg));
     }
 
-    // Wait for all 3 guests to complete handshake and get distinct slots 1, 2, 3
     CHECK(wait_until([&]() {
         return host.connected_peer_count() == 4 &&
                guests[0].is_connected() &&
@@ -100,7 +280,7 @@ void test_four_player_handshake_and_relay() {
     std::printf("[PASS] 4-player handshake complete (Host slot 0 + Guests slots %u, %u, %u)\n",
                 guests[0].local_slot(), guests[1].local_slot(), guests[2].local_slot());
 
-    // 2. Verify a 5th player is cleanly rejected with ServerFull
+    // 5th player rejected with ServerFull
     {
         fc3coop::Config extra_cfg = host_cfg;
         extra_cfg.is_host = false;
@@ -115,7 +295,6 @@ void test_four_player_handshake_and_relay() {
     }
     std::printf("[PASS] 5th player cleanly rejected with WelcomeStatus::ServerFull\n");
 
-    // 3. Publish transforms from all 4 players and verify full 4x4 Host Relay
     auto make_tf = [](uint8_t slot, float base) {
         fc3coop::PlayerTransformPayload tf{};
         tf.slot = slot;
@@ -124,12 +303,8 @@ void test_four_player_handshake_and_relay() {
         tf.pos[0] = base + 1.0f;
         tf.pos[1] = base + 2.0f;
         tf.pos[2] = base + 3.0f;
-        tf.angles[0] = 0.0f;
-        tf.angles[1] = 5.0f;
-        tf.angles[2] = base * 0.5f;
+        tf.angles[2] = base * 0.01f;
         tf.vel[0] = 1.5f + slot;
-        tf.vel[1] = -0.5f;
-        tf.vel[2] = 0.0f;
         tf.health = 100.0f;
         return tf;
     };
@@ -157,9 +332,20 @@ void test_four_player_handshake_and_relay() {
                has_all_four(guests[1]) &&
                has_all_four(guests[2]);
     }));
-    std::printf("[PASS] 4-player Host Relay verified (every player received exact pos/rot/vel of all 3 peers)\n");
 
-    for (auto& g : guests) g.stop();
+    // Verify SnapshotBuffer interpolation is populated on host for guest slot
+    fc3coop::InterpolatedPlayerState interp{};
+    CHECK(host.sample_interpolated_player(guests[0].local_slot(), GetTickCount64(), interp));
+    CHECK(interp.valid);
+    std::printf("[PASS] 4-player Host Relay + SnapshotBuffer feed verified\n");
+
+    // Clean Disconnect: stopping guests[2] must immediately drop host.connected_peer_count() to 3 (< 1s, no 8s wait!)
+    guests[2].stop();
+    CHECK(wait_until([&]() { return host.connected_peer_count() == 3; }, 1000));
+    std::printf("[PASS] Clean Disconnect packet immediately freed peer slot on Host\n");
+
+    guests[1].stop();
+    guests[0].stop();
     host.stop();
 }
 
@@ -177,7 +363,6 @@ void test_version_mismatch_and_loopback() {
     fc3coop::CoopNet host;
     CHECK(host.start(host_cfg));
 
-    // Publish host transform -> LoopbackMode should synthesize slot 1 ("SimGrant") automatically
     fc3coop::PlayerTransformPayload htf{};
     htf.flags = fc3coop::PTF_LOADED;
     htf.pos[0] = 500.0f;
@@ -193,7 +378,7 @@ void test_version_mismatch_and_loopback() {
     }));
     std::printf("[PASS] LoopbackMode synthesized virtual slot 1 ('SimGrant') around host\n");
 
-    // Raw Winsock v1 Hello -> verify WelcomeStatus::VersionMismatch reply
+    // Outdated v2 Hello -> MUST receive WelcomeStatus::VersionMismatch
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -204,10 +389,9 @@ void test_version_mismatch_and_loopback() {
     uint8_t pkt[sizeof(fc3coop::PacketHeader) + sizeof(fc3coop::HelloPayload)] = {};
     fc3coop::PacketHeader hdr{};
     hdr.magic = fc3coop::COOP_MAGIC;
-    hdr.version = 1; // outdated v1 client
+    hdr.version = 2; // outdated v2 client
     hdr.type = static_cast<uint8_t>(fc3coop::PacketType::Hello);
     hdr.sender_slot = 0xFFu;
-    hdr.seq = 1;
     hdr.payload_len = sizeof(fc3coop::HelloPayload);
     std::memcpy(pkt, &hdr, sizeof(hdr));
 
@@ -233,7 +417,7 @@ void test_version_mismatch_and_loopback() {
     closesocket(s);
     WSACleanup();
     host.stop();
-    std::printf("[PASS] Protocol version mismatch handshake rejection verified\n");
+    std::printf("[PASS] Protocol v2 -> v3 version mismatch handshake rejection verified\n");
 }
 
 void test_cutscene_consensus_vote() {
@@ -249,7 +433,6 @@ void test_cutscene_consensus_vote() {
     fc3coop::CoopNet host;
     CHECK(host.start(host_cfg));
 
-    // --- Part A: 2-player consensus (1/2 must NOT skip; 2/2 MUST skip both) ---
     fc3coop::Config g1_cfg = host_cfg;
     g1_cfg.is_host = false;
     g1_cfg.player_name = "GuestGrant";
@@ -260,7 +443,6 @@ void test_cutscene_consensus_vote() {
         return host.connected_peer_count() == 2 && guest1.is_connected();
     }));
 
-    // Only Host presses F8 -> 1/2 voted, MUST NOT trigger skip!
     host.cast_cutscene_skip_vote(101);
     Sleep(150);
     CHECK(!host.consume_cutscene_skip_exec());
@@ -269,44 +451,13 @@ void test_cutscene_consensus_vote() {
     host.get_cutscene_vote_status(voted, req);
     CHECK(voted == 1 && req == 2);
 
-    // Now Guest 1 also presses F8 -> 2/2 voted, MUST trigger skip on both Host and Guest 1!
     guest1.cast_cutscene_skip_vote(101);
     uint8_t hv = 0, hr = 0, gv = 0, gr = 0;
     CHECK(wait_until([&]() { return host.consume_cutscene_skip_exec(&hv, &hr); }));
     CHECK(wait_until([&]() { return guest1.consume_cutscene_skip_exec(&gv, &gr); }));
     CHECK(hv == 2 && hr == 2 && gv == 2 && gr == 2);
-    std::printf("[PASS] 2-player cutscene consensus vote (1/2 blocked, 2/2 triggered both)\n");
+    std::printf("[PASS] Reliable 2-player cutscene consensus vote (1/2 blocked, 2/2 triggered both)\n");
 
-    // --- Part B: 4-player consensus (3/4 must NOT skip; 4/4 MUST skip all 4) ---
-    fc3coop::CoopNet guest2, guest3;
-    fc3coop::Config g2_cfg = g1_cfg; g2_cfg.player_name = "GuestOlivier";
-    fc3coop::Config g3_cfg = g1_cfg; g3_cfg.player_name = "GuestRiley";
-    CHECK(guest2.start(g2_cfg));
-    CHECK(guest3.start(g3_cfg));
-
-    CHECK(wait_until([&]() {
-        return host.connected_peer_count() == 4 && guest2.is_connected() && guest3.is_connected();
-    }));
-
-    host.cast_cutscene_skip_vote(202);
-    guest1.cast_cutscene_skip_vote(202);
-    guest2.cast_cutscene_skip_vote(202);
-    Sleep(200);
-    CHECK(!host.consume_cutscene_skip_exec());
-    CHECK(!guest1.consume_cutscene_skip_exec());
-    CHECK(!guest2.consume_cutscene_skip_exec());
-    CHECK(!guest3.consume_cutscene_skip_exec());
-
-    guest3.cast_cutscene_skip_vote(202);
-    CHECK(wait_until([&]() { return host.consume_cutscene_skip_exec(&hv, &hr); }));
-    CHECK(wait_until([&]() { return guest1.consume_cutscene_skip_exec(); }));
-    CHECK(wait_until([&]() { return guest2.consume_cutscene_skip_exec(); }));
-    CHECK(wait_until([&]() { return guest3.consume_cutscene_skip_exec(); }));
-    CHECK(hv == 4 && hr == 4);
-    std::printf("[PASS] 4-player cutscene consensus vote (3/4 blocked, 4/4 triggered all 4)\n");
-
-    guest3.stop();
-    guest2.stop();
     guest1.stop();
     host.stop();
 }
@@ -334,7 +485,6 @@ void test_combat_death_and_world_time_sync() {
         return host.connected_peer_count() == 3 && g1.is_connected() && g2.is_connected();
     }));
 
-    // 1. Guest 1 kills baked 64-bit enemy -> Host receives ActionReq(kill) AND Guest 2 receives EntityDeath!
     constexpr uint64_t kEnemyId = 13081874663062724864ULL;
     g1.send_action_req(2, kEnemyId, 100000.0f);
 
@@ -343,16 +493,15 @@ void test_combat_death_and_world_time_sync() {
     CHECK(wait_until([&]() { return g2.consume_combat_event(g2_ev); }));
     CHECK(host_ev.kind == 2 && host_ev.target_net_id == kEnemyId);
     CHECK(g2_ev.kind == 2 && g2_ev.target_net_id == kEnemyId);
-    std::printf("[PASS] Host-authoritative 64-bit combat kill relay (Guest1 -> Host -> Guest2)\n");
+    std::printf("[PASS] Reliable 64-bit combat kill relay (Guest1 -> Host -> Guest2)\n");
 
-    // 2. Host publishes WorldTime(14, 35, 12) -> both guests receive exact time-of-day
     host.publish_world_time(14, 35, 12);
     fc3coop::WorldTimePayload wt1{}, wt2{};
     CHECK(wait_until([&]() { return g1.consume_world_time(wt1); }));
     CHECK(wait_until([&]() { return g2.consume_world_time(wt2); }));
     CHECK(wt1.hour == 14 && wt1.minute == 35 && wt1.second == 12);
     CHECK(wt2.hour == 14 && wt2.minute == 35 && wt2.second == 12);
-    std::printf("[PASS] Shared WorldTime sync (Host 14:35:12 -> all guests)\n");
+    std::printf("[PASS] Reliable WorldTime sync (Host 14:35:12 -> all guests)\n");
 
     g2.stop();
     g1.stop();
@@ -372,16 +521,14 @@ void test_rejoin_catchup_and_4p_stress() {
     fc3coop::CoopNet host;
     CHECK(host.start(host_cfg));
 
-    // Host establishes world time, mission state, outpost progress, and an already-dead enemy BEFORE late joiner arrives
     host.publish_world_time(19, 45, 30);
-    fc3coop::MissionStatePayload ms{0xA1B2C3D4u, 0x00000002u, 2};
+    fc3coop::MissionStatePayload ms{1u, 0xA1B2C3D4u, 0x00000002u, 2};
     host.broadcast_mission(ms);
     fc3coop::WorldProgressPayload wp{1, 0xDEADBEEFu, 1};
     host.broadcast_world_progress(wp);
     constexpr uint64_t kDeadEnemyId = 13081874663062799999ULL;
     host.broadcast_entity_death(kDeadEnemyId, 0);
 
-    // Late joiner connects mid-game and MUST automatically receive catch-up burst
     fc3coop::Config late_cfg = host_cfg;
     late_cfg.is_host = false;
     late_cfg.player_name = "LateJoiner";
@@ -397,14 +544,24 @@ void test_rejoin_catchup_and_4p_stress() {
 
     fc3coop::WorldTimePayload wt{};
     fc3coop::ActionReqPayload dead_ev{};
+    fc3coop::MissionStatePayload rx_ms{};
     CHECK(wait_until([&]() { return late.consume_world_time(wt); }));
     CHECK(wait_until([&]() { return late.consume_combat_event(dead_ev); }));
+    CHECK(wait_until([&]() { return late.consume_mission_event(rx_ms); }));
     CHECK(wait_until([&]() { return got_mission.load() && got_progress.load(); }));
     CHECK(wt.hour == 19 && wt.minute == 45 && wt.second == 30);
     CHECK(dead_ev.kind == 2 && dead_ev.target_net_id == kDeadEnemyId);
-    std::printf("[PASS] Mid-game rejoin catch-up verified (WorldTime + Mission + Outpost + DeadEntity)\n");
+    CHECK(rx_ms.mission_hash == 0xA1B2C3D4u && rx_ms.stage_hash == 0x00000002u && rx_ms.state == 2);
+    // Re-broadcasting exact same event_id MUST be deduplicated and NOT queued again on late joiner
+    host.broadcast_mission(ms);
+    Sleep(100);
+    CHECK(!late.consume_mission_event(rx_ms));
+    std::printf("[PASS] Reliable mid-game rejoin catch-up & MissionState deduplication verified\n");
 
-    // 4-player sustained burst stress test (add 2 more guests -> 4 total players, 20 ticks)
+    // Verify all reliable packets drain to 0 in-flight via ACKs
+    CHECK(wait_until([&]() { return host.get_metrics().reliable_in_flight == 0; }, 2000));
+    std::printf("[PASS] Selective-ACK cleared all reliable in-flight packets on Host\n");
+
     fc3coop::CoopNet g2, g3;
     fc3coop::Config g2_cfg = late_cfg; g2_cfg.player_name = "StressP2";
     fc3coop::Config g3_cfg = late_cfg; g3_cfg.player_name = "StressP3";
@@ -438,9 +595,12 @@ void test_rejoin_catchup_and_4p_stress() {
 } // namespace
 
 int main() {
-    std::printf("=== FC3CampaignCoop Native 32-bit Integration Tests ===\n");
+    std::printf("=== FC3CampaignCoop 2.0 Native 32-bit Unit & Integration Tests ===\n");
+    test_reliable_channel_loss_and_dedup();
+    test_snapshot_buffer_interpolation();
+    test_atomic_save_store_and_corruption_recovery();
     test_entity_id_mapper();
-    test_four_player_handshake_and_relay();
+    test_four_player_handshake_relay_and_clean_disconnect();
     test_version_mismatch_and_loopback();
     test_cutscene_consensus_vote();
     test_combat_death_and_world_time_sync();

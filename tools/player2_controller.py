@@ -15,8 +15,10 @@ import tkinter as tk
 from tkinter import ttk
 
 MAGIC = 0x46433343
-VER = 2
-BUILD = 0x20261208
+VER = 3
+BUILD = 0x20261209
+HDR_FMT = "<IHBBBBHHHII"
+HDR_SIZE = struct.calcsize(HDR_FMT)
 
 
 class Player2App(tk.Tk):
@@ -29,7 +31,7 @@ class Player2App(tk.Tk):
 
         self.addr = (host_ip, port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.settimeout(0.05)
+        self.sock.setblocking(False)
         self.seq = 1
         self.running = True
 
@@ -99,11 +101,14 @@ class Player2App(tk.Tk):
     def vote_skip(self):
         if self.slot is not None:
             payload = struct.pack("<BIB", self.slot, 0, 1)
-            self._send_pkt(12, self.slot, payload)
+            self._send_pkt(12, self.slot, payload, flags=1)
             self.status_var.set(f"Connected (Slot {self.slot}) - Sent Cutscene Skip Vote!")
 
-    def _send_pkt(self, ptype: int, slot: int, payload: bytes):
-        hdr = struct.pack("<IHBBIH", MAGIC, VER, ptype, slot, self.seq, len(payload))
+    def _send_pkt(self, ptype: int, slot: int, payload: bytes, flags: int = 0):
+        ts_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        hdr = struct.pack(
+            HDR_FMT, MAGIC, VER, ptype, flags, slot, 0, len(payload), self.seq & 0xFFFF, 0, 0, ts_ms
+        )
         self.seq += 1
         try:
             self.sock.sendto(hdr + payload, self.addr)
@@ -114,26 +119,37 @@ class Player2App(tk.Tk):
         hello = struct.pack("<HII32s", VER, BUILD, 0x22224444, b"Player2")
         last_hb = 0.0
         last_send = 0.0
+        last_rx = 0.0
         frame = 1
 
         while self.running:
-            try:
-                data, _ = self.sock.recvfrom(2048)
-                if len(data) >= 14:
-                    magic, _ver, ptype, _ss, _sseq, plen = struct.unpack_from("<IHBBIH", data, 0)
-                    payload = data[14 : 14 + plen]
-                    if magic == MAGIC and ptype == 2 and len(payload) >= 9 and payload[0] == 0:
-                        self.slot = payload[1]
-                    elif magic == MAGIC and ptype == 4 and len(payload) >= 52:
-                        sl, fl, _st, _arch, _fr, x, y, z, *_ = struct.unpack_from("<BBBBI3f3f3ffI", payload, 0)
-                        if sl == 0 and (fl & 1):
-                            self.host_pos = [x, y, z]
-                            if self.pos is None:
-                                self.pos = [x + 2.5, y, z]
-            except OSError:
-                pass
+            for _ in range(16):
+                try:
+                    data, _ = self.sock.recvfrom(2048)
+                    if len(data) >= HDR_SIZE:
+                        magic, _ver, ptype, _flags, _ss, _res, plen, _sseq, _ack, _abits, _ts = struct.unpack_from(HDR_FMT, data, 0)
+                        payload = data[HDR_SIZE : HDR_SIZE + plen]
+                        if magic == MAGIC:
+                            last_rx = time.time()
+                        if magic == MAGIC and ptype == 2 and len(payload) >= 9 and payload[0] == 0:
+                            self.slot = payload[1]
+                        elif magic == MAGIC and ptype == 17:
+                            self.slot = None
+                        elif magic == MAGIC and ptype == 4 and len(payload) >= 52:
+                            sl, fl, _st, _arch, _fr, x, y, z, *_ = struct.unpack_from("<BBBBI3f3f3ffI", payload, 0)
+                            if sl == 0 and (fl & 1):
+                                self.host_pos = [x, y, z]
+                                if self.pos is None:
+                                    self.pos = [x + 2.5, y, z]
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
 
             now = time.time()
+            if self.slot is not None and last_rx > 0.0 and (now - last_rx) > 4.0:
+                self.slot = None
+                self.status_var.set("Host restarted/lost - reconnecting...")
             if self.slot is None:
                 if now - last_hb >= 0.5:
                     last_hb = now
@@ -142,8 +158,8 @@ class Player2App(tk.Tk):
                 if now - last_hb >= 1.0:
                     last_hb = now
                     self._send_pkt(10, self.slot, b"\x01")
-                if self.pos is not None and now - last_send >= 0.05:
-                    dt = min(now - last_send, 0.1) if last_send else 0.05
+                if self.pos is not None and now - last_send >= 0.033:
+                    dt = min(now - last_send, 0.1) if last_send else 0.033
                     last_send = now
                     vx = vy = vz = 0.0
                     move_speed = 4.2
@@ -174,6 +190,7 @@ class Player2App(tk.Tk):
                     )
                     frame += 1
                     self._send_pkt(4, self.slot, tf)
+            time.sleep(0.008)
 
     def _update_labels(self):
         if self.slot is not None:

@@ -1,5 +1,9 @@
 #pragma once
 #include "config.h"
+#include "networking/protocol.h"
+#include "networking/reliable_channel.h"
+#include "movement/snapshot_buffer.h"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -7,159 +11,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fc3coop {
-
-constexpr uint32_t COOP_MAGIC = 0x46433343u; // "FC3C"
-constexpr uint16_t COOP_PROTO_VER = 2;
-constexpr uint32_t COOP_BUILD_ID = 0x20261208u;
-constexpr size_t MAX_COOP_PLAYERS = 4;
-constexpr uint64_t PEER_TIMEOUT_MS = 8000;
-constexpr uint64_t DYNAMIC_NET_ID_PREFIX = 0xFC3C000000000000ULL;
-constexpr uint64_t INVALID_ENTITY_ID = ~0ULL;
-
-enum class PacketType : uint8_t {
-    Hello = 1,
-    Welcome = 2,
-    Roster = 3,
-    PlayerTransform = 4,
-    MissionState = 5,
-    DominoEvent = 6,
-    CutsceneCtrl = 7,
-    WorldProgress = 8,
-    TetherPos = 9,
-    Heartbeat = 10,
-    EntitySpawn = 11,
-    CutsceneVote = 12,
-    CutsceneSkipExec = 13,
-    ActionReq = 14,
-    EntityDeath = 15,
-    WorldTime = 16,
-};
-
-enum class WelcomeStatus : uint8_t {
-    Ok = 0,
-    VersionMismatch = 1,
-    ServerFull = 2,
-};
-
-enum PlayerTransformFlags : uint8_t {
-    PTF_LOADED     = 1u << 0,
-    PTF_CROUCHED   = 1u << 1,
-    PTF_SPRINTING  = 1u << 2,
-    PTF_AIMING     = 1u << 3,
-    PTF_FIRING     = 1u << 4,
-    PTF_IN_VEHICLE = 1u << 5,
-    PTF_DEAD       = 1u << 6,
-};
-
-#pragma pack(push, 1)
-struct PacketHeader {
-    uint32_t magic;
-    uint16_t version;
-    uint8_t type;
-    uint8_t sender_slot;
-    uint32_t seq;
-    uint16_t payload_len;
-};
-
-struct HelloPayload {
-    uint16_t client_proto_ver;
-    uint32_t build_id;
-    uint32_t client_nonce;
-    char player_name[32];
-};
-
-struct RosterSlotWire {
-    uint8_t slot;
-    uint8_t active;
-    uint8_t archetype_id; // 0=Jason, 1=Grant, 2=Olivier/Sam, 3=Riley/Willis
-    char name[32];
-};
-
-struct WelcomePayload {
-    uint8_t status; // WelcomeStatus
-    uint8_t assigned_slot;
-    uint16_t host_proto_ver;
-    uint32_t host_build_id;
-    uint8_t max_players;
-    RosterSlotWire roster[MAX_COOP_PLAYERS];
-};
-
-struct RosterPayload {
-    RosterSlotWire roster[MAX_COOP_PLAYERS];
-};
-
-struct PlayerTransformPayload {
-    uint8_t slot;
-    uint8_t flags;
-    uint8_t stance;
-    uint8_t archetype_id;
-    uint32_t engine_frame;
-    float pos[3];
-    float angles[3];
-    float vel[3];
-    float health;
-    uint32_t weapon_hash;
-};
-
-struct TetherPayload {
-    float x;
-    float y;
-    float z;
-    float yaw;
-    uint32_t zone_hash;
-};
-
-struct CutscenePayload {
-    uint8_t action; // 1 = START, 2 = END, 3 = SKIP
-    uint32_t sequence_hash;
-    TetherPayload post_spawn;
-};
-
-struct MissionStatePayload {
-    uint32_t mission_hash;
-    uint32_t stage_hash;
-    uint8_t state; // 1 = START, 2 = OBJECTIVE, 3 = COMPLETE, 4 = FAIL
-};
-
-struct WorldProgressPayload {
-    uint8_t kind; // 1 = Outpost, 2 = RadioTower, 3 = Relic/Collectible
-    uint32_t item_hash;
-    uint8_t value;
-};
-
-struct CutsceneVotePayload {
-    uint8_t slot;
-    uint32_t cutscene_seq_id;
-    uint8_t voted; // 1 = voted to skip, 0 = cleared
-};
-
-struct CutsceneSkipExecPayload {
-    uint32_t cutscene_seq_id;
-    uint8_t voters;
-    uint8_t required;
-};
-
-struct ActionReqPayload {
-    uint8_t kind;            // 1 = Damage, 2 = Kill, 3 = Heal, 4 = Interact
-    uint8_t instigator_slot;
-    uint64_t target_net_id;
-    float value;
-};
-
-struct EntityDeathPayload {
-    uint64_t target_net_id;
-    uint8_t killer_slot;
-};
-
-struct WorldTimePayload {
-    uint8_t hour;
-    uint8_t minute;
-    uint8_t second;
-};
-#pragma pack(pop)
 
 struct PeerInfo {
     uint8_t slot = 0;
@@ -179,7 +34,7 @@ struct RemotePlayerState {
     char name[32] = {};
 };
 
-// Shared 64-bit entity identifier mapper across all 4 PCs:
+// Shared 64-bit entity identifier mapper across all peers:
 // - Pre-placed campaign/world entities keep their deterministic baked 64-bit EntityId unchanged.
 // - Dynamically spawned entities get a network ID (0xFC3C000000000000 | slot<<40 | seq) mapped to local EntityIds.
 class EntityIdMapper {
@@ -244,27 +99,47 @@ public:
     uint16_t bound_port() const { return bound_port_; }
     size_t connected_peer_count() const;
 
-    // Publish local transform (Host broadcasts to all guests; Guest sends to Host which relays to other guests)
+    // Unreliable sequenced local transform (30 Hz adaptive)
     void publish_local_transform(PlayerTransformPayload tf);
     bool get_player_state(uint8_t slot, RemotePlayerState& out) const;
+    bool sample_interpolated_player(uint8_t slot, uint64_t now_ms, InterpolatedPlayerState& out) const;
 
+    // Reliable gameplay & session broadcasts
     void broadcast_tether(const TetherPayload& pos);
     void broadcast_cutscene(const CutscenePayload& cs);
     void broadcast_mission(const MissionStatePayload& ms);
+    bool consume_mission_event(MissionStatePayload& out);
     void broadcast_world_progress(const WorldProgressPayload& wp);
+    bool consume_world_progress(WorldProgressPayload& out);
 
-    // Stage 2: All-players consensus cutscene skip (keybind-only, never auto-skips)
+    // All-players consensus cutscene skip (keybind-only, reliable)
     void cast_cutscene_skip_vote(uint32_t cutscene_seq_id = 0);
     void reset_cutscene_votes();
     bool consume_cutscene_skip_exec(uint8_t* out_voters = nullptr, uint8_t* out_required = nullptr);
     void get_cutscene_vote_status(uint8_t& out_voted, uint8_t& out_required) const;
 
-    // Stage 4: Host-authoritative combat, entity death, and shared world time sync
+    // Host-authoritative combat, entity death, and shared world time sync (reliable)
     void send_action_req(uint8_t kind, uint64_t target_net_id, float value);
     void broadcast_entity_death(uint64_t target_net_id, uint8_t killer_slot);
     bool consume_combat_event(ActionReqPayload& out);
     void publish_world_time(uint8_t hour, uint8_t minute, uint8_t second);
     bool consume_world_time(WorldTimePayload& out);
+
+    // Network telemetry (aggregate for host, host-link for guest)
+    NetworkMetrics get_metrics() const;
+    NetworkMetrics get_peer_metrics(uint8_t slot) const;
+
+    // Snapshot of host authoritative state for persistence
+    void export_host_state(std::vector<uint32_t>& out_items,
+                           std::vector<uint64_t>& out_dead,
+                           WorldTimePayload& out_time,
+                           bool& out_has_time,
+                           MissionStatePayload& out_mission,
+                           bool& out_has_mission) const;
+    void import_host_state(const std::vector<uint32_t>& items,
+                           const std::vector<uint64_t>& dead,
+                           const WorldTimePayload* time,
+                           const MissionStatePayload* mission);
 
     EntityIdMapper& entity_ids() { return entity_ids_; }
     const EntityIdMapper& entity_ids() const { return entity_ids_; }
@@ -273,17 +148,39 @@ public:
     void set_callback(PacketCallback cb);
 
 private:
+    struct OutgoingDatagram {
+        uint32_t ip = 0;
+        uint16_t port = 0;
+        std::vector<uint8_t> bytes;
+    };
+
     void pump_loop();
     void check_timeouts(uint64_t now);
     void update_loopback_sim(uint64_t now);
+    void flush_retransmits_and_acks(uint64_t now);
     void fill_roster_locked(RosterSlotWire out[MAX_COOP_PLAYERS]) const;
-    void broadcast_roster_locked();
+    void queue_roster_broadcast_locked(uint64_t now, std::vector<OutgoingDatagram>& out);
+    void queue_rejoin_catchup_locked(uint8_t slot, uint64_t now, std::vector<OutgoingDatagram>& out);
+
+    OutgoingDatagram build_datagram_locked(
+        uint32_t ip,
+        uint16_t port,
+        ReliableChannel* ch,
+        uint16_t proto_ver,
+        uint8_t sender_slot,
+        PacketType type,
+        uint8_t flags,
+        uint16_t explicit_seq,
+        const void* payload,
+        size_t len,
+        uint64_t now);
+
+    void send_datagram(const OutgoingDatagram& dg);
+    void send_datagrams(const std::vector<OutgoingDatagram>& list);
+    void send_unreliable_to_all(PacketType type, const void* payload, size_t len);
+    void send_reliable_to_all(PacketType type, const void* payload, size_t len);
+
     void handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t* buf, size_t len);
-    void send_raw_ex(uint32_t ip, uint16_t port, uint16_t proto_ver, uint8_t sender_slot, PacketType type, const void* payload, size_t len);
-    void send_raw(uint32_t ip, uint16_t port, PacketType type, const void* payload, size_t len);
-    void send_to_all(PacketType type, const void* payload, size_t len);
-    void relay_from_slot(uint8_t origin_slot, PacketType type, const void* payload, size_t len);
-    void send_rejoin_catchup_locked(uint32_t ip, uint16_t port);
     uint8_t connected_real_mask_locked() const;
     bool evaluate_cutscene_consensus_locked(uint32_t seq_id, CutsceneSkipExecPayload& out_exec);
 
@@ -297,12 +194,14 @@ private:
     std::atomic<bool> welcome_ok_{false};
     std::atomic<uint8_t> welcome_status_{0};
     std::atomic<uint8_t> local_slot_{0};
-    std::atomic<uint32_t> seq_{1};
+    std::atomic<uint32_t> ping_seq_{1};
     std::thread thread_;
 
     mutable std::mutex mtx_;
     PeerInfo peers_[MAX_COOP_PLAYERS]{};
     RemotePlayerState player_states_[MAX_COOP_PLAYERS]{};
+    ReliableChannel peer_channels_[MAX_COOP_PLAYERS]{}; // Host uses [1..3]; Guest uses [0] for host link
+    SnapshotBuffer snapshots_[MAX_COOP_PLAYERS]{};
     EntityIdMapper entity_ids_;
     PacketCallback callback_;
 
@@ -313,16 +212,20 @@ private:
     uint8_t cutscene_skip_required_ = 0;
 
     std::vector<ActionReqPayload> pending_combat_;
+    std::vector<MissionStatePayload> pending_missions_;
+    std::vector<WorldProgressPayload> pending_world_progress_;
     WorldTimePayload pending_world_time_{};
     bool has_pending_world_time_ = false;
 
-    // Host-authoritative session state replayed to mid-game joiners / rejoiners
+    // Host-authoritative session state replayed reliably to mid-game joiners / rejoiners
+    std::atomic<uint32_t> next_mission_event_id_{1};
     WorldTimePayload host_world_time_{};
     bool has_host_world_time_ = false;
     MissionStatePayload host_mission_state_{};
     bool has_host_mission_state_ = false;
     std::vector<WorldProgressPayload> host_world_progress_;
     std::vector<uint64_t> host_dead_entities_;
+    std::unordered_set<uint32_t> seen_mission_events_;
 };
 
 } // namespace fc3coop

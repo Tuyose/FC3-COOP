@@ -103,8 +103,10 @@ LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS* ep) {
         }
 
         const CrashBreadcrumb bc = g_breadcrumb;
-        write_raw_line(h, "Breadcrumb: frame=%u game_time=%.2f slot=%u peers=%u player_id=%llu pos=(%.2f, %.2f, %.2f)",
-                       bc.engine_frame, bc.game_time, bc.local_slot, bc.peer_count,
+        write_raw_line(h, "Breadcrumb: frame=%u game_time=%.2f role=%s conn=%u slot=%u peers=%u rtt=%.1fms loss=%.1f%% lua_errs=%u",
+                       bc.engine_frame, bc.game_time, bc.is_host ? "HOST" : "GUEST", bc.is_connected,
+                       bc.local_slot, bc.peer_count, bc.rtt_ms, bc.packet_loss_pct, bc.lua_error_count);
+        write_raw_line(h, "PlayerState: player_id=%llu pos=(%.2f, %.2f, %.2f)",
                        static_cast<unsigned long long>(bc.local_player_id),
                        bc.player_pos[0], bc.player_pos[1], bc.player_pos[2]);
 

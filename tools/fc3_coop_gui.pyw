@@ -14,9 +14,12 @@ from __future__ import annotations
 import io
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from contextlib import redirect_stderr, redirect_stdout
@@ -92,7 +95,7 @@ class App(tk.Tk):
         self.loopback_var = tk.BooleanVar(value=bool(cfg.get("loopback_mode", False)))
         self.update_var = tk.StringVar(value=f"v{fc3_updater.APP_VERSION} (checking GitHub...)" if auto_check_updates else f"v{fc3_updater.APP_VERSION}")
         self.pending_update: fc3_updater.UpdateInfo | None = None
-        self.status_vars = {k: tk.StringVar(value="...") for k in ("game", "install", "laa", "running")}
+        self.status_vars = {k: tk.StringVar(value="...") for k in ("game", "install", "laa", "running", "session")}
         bundled = fc3_setup.find_native_dll()
         self._bundled_dll_sha = fc3_setup.sha256(bundled) if bundled else ""
         self.buttons: list[ttk.Button] = []
@@ -133,6 +136,9 @@ class App(tk.Tk):
             ttk.Label(st, text=label + ":").grid(row=i // 2, column=(i % 2) * 2, sticky="e", padx=6, pady=2)
             ttk.Label(st, textvariable=self.status_vars[key], font=("Segoe UI", 9, "bold")).grid(
                 row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=6)
+        ttk.Label(st, text="Live session:").grid(row=2, column=0, sticky="e", padx=6, pady=2)
+        ttk.Label(st, textvariable=self.status_vars["session"], font=("Consolas", 9)).grid(
+            row=2, column=1, columnspan=3, sticky="w", padx=6)
 
         inst = ttk.LabelFrame(self, text="2. Install / update (instant native install - backs up saves & original files first)")
         inst.pack(fill="x", **pad)
@@ -156,6 +162,7 @@ class App(tk.Tk):
         self.join_row.pack(fill="x", padx=6, pady=2)
         ttk.Label(self.join_row, text="Host's IP address:").pack(side="left")
         ttk.Entry(self.join_row, textvariable=self.ip_var, width=22).pack(side="left", padx=6)
+        ttk.Button(self.join_row, text="Test Host (UDP)", command=self.do_test_host).pack(side="left", padx=4)
 
         self.host_row = ttk.Frame(play)
         self.host_row.pack(fill="x", padx=6, pady=2)
@@ -351,6 +358,69 @@ class App(tk.Tk):
         except Exception:
             running = False
         self.status_vars["running"].set("yes" if running else "no")
+        self._refresh_live_session(p, running)
+
+    def _refresh_live_session(self, game_dir: Path, running: bool):
+        if not running or not looks_like_game(game_dir):
+            self.status_vars["session"].set("idle (launch game to connect)")
+            return
+        log_path = game_dir / "bin/fc3_coop.log"
+        if not log_path.is_file():
+            self.status_vars["session"].set("running (waiting for co-op log...)")
+            return
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-25:]
+            for line in reversed(tail):
+                if "[Director] F10 Status:" in line:
+                    self.status_vars["session"].set(line.split("Status:", 1)[1].strip())
+                    return
+                if "[Tick]" in line:
+                    m = re.search(r"loaded=(\d+).*slot=(\d+)\s+peers=(\d+)", line)
+                    if m:
+                        self.status_vars["session"].set(
+                            f"in-game={m.group(1)} | slot={m.group(2)} | peers={m.group(3)}"
+                        )
+                        return
+            self.status_vars["session"].set("running (initializing...)")
+        except OSError:
+            self.status_vars["session"].set("running")
+
+    def do_test_host(self):
+        raw_ip = self.ip_var.get().strip()
+        if not raw_ip:
+            messagebox.showwarning("Host IP", "Enter the Host's IP address first.")
+            return
+        self.say(f"Testing Protocol v3 UDP reachability to {raw_ip}:{fc3_setup.DEFAULT_PORT}...")
+
+        def probe():
+            try:
+                ip = socket.gethostbyname(raw_ip)
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.settimeout(1.5)
+                # Send Protocol v3 Hello probe (build_id=0) to check live Host reachability & version
+                hello = struct.pack("<HII32s", 3, 0, 0xCAFEBABE, b"LobbyProbe")
+                ts_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
+                hdr = struct.pack("<IHBBBBHHHII", 0x46433343, 3, 1, 0, 0xFF, 0, len(hello), 1, 0, 0, ts_ms)
+                t0 = time.monotonic()
+                s.sendto(hdr + hello, (ip, fc3_setup.DEFAULT_PORT))
+                data, _ = s.recvfrom(512)
+                rtt = (time.monotonic() - t0) * 1000.0
+                if len(data) >= 26 and struct.unpack_from("<I", data, 0)[0] == 0x46433343:
+                    slot = data[25]
+                    disc = struct.pack("<BB", slot, 0)
+                    dhdr = struct.pack("<IHBBBBHHHII", 0x46433343, 3, 17, 0, slot, 0, len(disc), 2, 0, 0, ts_ms)
+                    s.sendto(dhdr + disc, (ip, fc3_setup.DEFAULT_PORT))
+                    msg = f"Host {ip}:{fc3_setup.DEFAULT_PORT} REACHABLE! (RTT={rtt:.1f} ms, Protocol v3 OK)"
+                else:
+                    msg = f"Unexpected UDP reply from {ip}:{fc3_setup.DEFAULT_PORT}."
+                s.close()
+            except socket.timeout:
+                msg = f"No reply from {raw_ip}:{fc3_setup.DEFAULT_PORT} (Host not in-game yet or UDP 47353 blocked)."
+            except OSError as e:
+                msg = f"Network error probing {raw_ip}: {e}"
+            self.after(0, lambda m=msg: self.say(m))
+
+        threading.Thread(target=probe, daemon=True).start()
 
     def poll(self):
         self.refresh_status()

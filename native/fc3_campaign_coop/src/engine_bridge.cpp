@@ -26,6 +26,7 @@ static_assert(sizeof(LuaTValue) == 8, "Dunia 2 Lua 5.1 TValue must be 8 bytes");
 constexpr int LUA_TBOOLEAN_TAG = 1;
 constexpr int LUA_TNUMBER_TAG = 3;
 constexpr int LUA_TSTRING_TAG = 4;
+constexpr int LUA_TFUNCTION_TAG = 6;
 
 struct Vec3 {
     float x;
@@ -256,10 +257,10 @@ struct LuaCallS {
     int nresults;
 };
 
-// Embedded self-contained 4-player Lua runtime injected directly into the live game lua_State*
+// Embedded self-contained Lua runtime injected directly into the live game lua_State*
 // from CTimer::Update — every function stays <= 6 locals to respect Dunia 2 Lua 5.1's register cap!
 const char* const kCoopBootstrapLua = R"LUA(
-FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false };
+FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false, evHooked = false, msHooked = false, fireTicks = 0, deadApplied = {} };
 
 FC3CoopRT.archetypes = {
     [0] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
@@ -282,9 +283,69 @@ function FC3Coop_HookCutscenes()
         sm.StartCinematicSequenceWithMetaId = function(self, meta, ent, seq)
             FC3CoopRT.csEnt = ent;
             FC3CoopRT.csSeq = seq;
+            DoConsoleCommand("__coop:cutscene_start:" .. tostring(seq or 0));
             return o1(self, meta, ent, seq);
         end;
     end;
+end;
+
+function FC3Coop_HookMissions()
+    if (FC3CoopRT.msHooked or CMissionManager == nil or CMissionManager.GetInstance == nil) then return; end;
+    FC3CoopRT.msHooked = true;
+    local ok, mm = pcall(CMissionManager.GetInstance);
+    if (not ok or mm == nil) then return; end;
+    local tgt = (type(mm) == "table") and mm or (getmetatable ~= nil and getmetatable(mm) or nil);
+    if (type(tgt) == "table" and type(tgt.__index) == "table") then tgt = tgt.__index; end;
+    if (type(tgt) ~= "table" or type(tgt.SetMBlockLayerStateById) ~= "function") then return; end;
+    local orig = tgt.SetMBlockLayerStateById;
+    local okSet = pcall(function()
+        tgt.SetMBlockLayerStateById = function(self, blk, lyr, st)
+            if (not FC3CoopRT.applyingMission and blk ~= nil and lyr ~= nil and st ~= nil) then
+                DoConsoleCommand("__coop:mission_layer:" .. tostring(blk) .. ":" .. tostring(lyr) .. ":" .. tostring(st));
+            end;
+            return orig(self, blk, lyr, st);
+        end;
+    end);
+    if (okSet) then
+        FC3Coop_Log("Hooked CMissionManager.SetMBlockLayerStateById for cooperative mission sync");
+    end;
+end;
+
+function FC3Coop_HookCombatEvents(player)
+    if (FC3CoopRT.evHooked or CEntityGroupManager_GetInstance == nil) then return; end;
+    local ok, egm = pcall(CEntityGroupManager_GetInstance);
+    if (not ok or egm == nil) then return; end;
+    FC3CoopRT.evHooked = true;
+    FC3CoopRT.ev = {
+        OnDie = function(self, ev, inst, reason, victim, emitter)
+            if (victim == nil) then return; end;
+            local idStr = tostring(victim);
+            if (FC3CoopRT.deadApplied[idStr]) then return; end;
+            FC3CoopRT.deadApplied[idStr] = true;
+            DoConsoleCommand("__coop:report_kill:" .. idStr);
+        end,
+        OnShoot = function(self, ev, wielder, name, cls, ammo)
+            FC3CoopRT.fireTicks = 4;
+        end,
+    };
+    pcall(egm.RegisterScriptEvent, egm, player, "Die", FC3CoopRT.ev, "OnDie");
+    pcall(egm.RegisterScriptEvent, egm, player, "CFCXWeaponShootEvent", FC3CoopRT.ev, "OnShoot");
+    if (CScriptCallbackSystem_GetInstance ~= nil) then
+        local ok2, scs = pcall(CScriptCallbackSystem_GetInstance);
+        if (ok2 and scs ~= nil) then
+            FC3CoopRT.wp = {
+                OnTower = function(self, id)
+                    if (id ~= nil) then DoConsoleCommand("__coop:world_progress:2:" .. tostring(id)); end;
+                end,
+                OnCollect = function(self, id)
+                    if (id ~= nil) then DoConsoleCommand("__coop:world_progress:3:" .. tostring(id)); end;
+                end,
+            };
+            pcall(scs.RegisterEventCallback, scs, player, FC3CoopRT.wp, "OnTower", "CRadioTowerFinishedEvent");
+            pcall(scs.RegisterEventCallback, scs, player, FC3CoopRT.wp, "OnCollect", "CCollectibleCollectedEvent");
+        end;
+    end;
+    FC3Coop_Log("Registered live combat & world-progress listeners (Die, Shoot, RadioTower, Collectible)");
 end;
 
 function FC3Coop_DoCutsceneSkip()
@@ -358,22 +419,22 @@ function FC3Coop_AcquirePeer(slot, p, ent)
 end;
 
 function FC3Coop_StepPos(p, ent, pos)
-    if (p.cx == nil) then
-        p.cx, p.cy, p.cz = pos[1], pos[2], pos[3];
-        return pos;
-    end;
     local gz = CAPI_Entity.GetEntityPosition(ent, 2);
     local tz = (gz ~= nil and math.abs(pos[3] - gz) < 1.5) and gz or pos[3];
+    if (p.cx == nil) then
+        p.cx, p.cy, p.cz = pos[1], pos[2], tz;
+        return { p.cx, p.cy, p.cz };
+    end;
     local dx = pos[1] - p.cx;
     local dy = pos[2] - p.cy;
     local dz = tz - p.cz;
     local d2 = dx * dx + dy * dy + dz * dz;
     if (d2 > 25.0) then
         p.cx, p.cy, p.cz = pos[1], pos[2], tz;
-    elseif (d2 > 0.0004) then
-        p.cx = p.cx + dx * 0.45;
-        p.cy = p.cy + dy * 0.45;
-        p.cz = p.cz + dz * 0.45;
+    elseif (d2 > 0.0001) then
+        p.cx = p.cx + dx * 0.40;
+        p.cy = p.cy + dy * 0.40;
+        p.cz = p.cz + dz * 0.40;
     end;
     return { p.cx, p.cy, p.cz };
 end;
@@ -386,7 +447,7 @@ function FC3Coop_StepYaw(p, ent, yaw)
         local diff = yaw - p.yaw;
         while (diff > 3.1415926) do diff = diff - 6.2831853; end;
         while (diff < -3.1415926) do diff = diff + 6.2831853; end;
-        p.yaw = p.yaw + diff * 0.45;
+        p.yaw = p.yaw + diff * 0.35;
     end;
     pcall(CAPI_Entity.SetEntityAngle, ent, 2, p.yaw);
 end;
@@ -410,7 +471,7 @@ function FC3Coop_SyncPeer(slot, p, pos, yaw, stance)
         FC3Coop_SyncStance(p, ent, stance);
     elseif (ent ~= nil) then
         p.unloaded = p.unloaded + 1;
-        if (p.unloaded >= 100) then
+        if (p.unloaded >= 150) then
             if (valid) then pcall(CAPI_Entity.RemoveEntity, ent); end;
             p.entity, p.unloaded, p.cx, p.yaw = nil, 0, nil, nil;
             FC3Coop_Log("Slot " .. slot .. " body unloaded for 5s; respawning");
@@ -442,22 +503,36 @@ function FC3Coop_UpdateSlot(slot)
 end;
 
 function FC3Coop_PublishLocal(player)
-    if (FC3CoopRT.ticks % 4 ~= 0 or CAPI_Pawn == nil) then return; end;
+    if (FC3CoopRT.ticks % 6 ~= 0 or CAPI_Pawn == nil) then return; end;
     local st = 0;
     local fl = 0;
     if (CAPI_Pawn.GetPawnStance ~= nil) then
         local ok, v = pcall(CAPI_Pawn.GetPawnStance, player);
         if (ok and type(v) == "number") then st = v; end;
     end;
+    if (CAPI_Pawn.GetPawnVehicle ~= nil) then
+        local ok, veh = pcall(CAPI_Pawn.GetPawnVehicle, player);
+        if (ok and veh ~= nil and veh ~= GetInvalidEntityId()) then fl = fl + 32; end;
+    end;
     if (CAPI_Pawn.IsPawnDead ~= nil) then
         local ok, d = pcall(CAPI_Pawn.IsPawnDead, player);
-        if (ok and d == true) then fl = fl + 64; end;
+        if (ok and d == true) then
+            fl = fl + 64;
+            FC3CoopRT.wasDead = true;
+        elseif (ok and d == false and FC3CoopRT.wasDead) then
+            FC3CoopRT.wasDead = false;
+            DoConsoleCommand("__coop:request_tether");
+        end;
+    end;
+    if (FC3CoopRT.fireTicks > 0) then
+        FC3CoopRT.fireTicks = FC3CoopRT.fireTicks - 1;
+        fl = fl + 16;
     end;
     DoConsoleCommand("__coop:local_state:" .. tostring(st) .. ":" .. tostring(fl));
 end;
 
 function FC3Coop_SyncTime()
-    if (FC3CoopRT.ticks % 100 ~= 20 or GetTimeOfDay == nil or SetTimeOfDay == nil) then return; end;
+    if (FC3CoopRT.ticks % 300 ~= 20 or GetTimeOfDay == nil or SetTimeOfDay == nil) then return; end;
     local ok, t = pcall(GetTimeOfDay);
     if (not ok or type(t) ~= "table") then return; end;
     local ch, cm, cs = math.floor(t[1] or 0), math.floor(t[2] or 0), math.floor(t[3] or 0);
@@ -473,27 +548,70 @@ end;
 function FC3Coop_DoCombat(player)
     local has, kind, idStr, val = DoConsoleCommand("__coop:pop_combat");
     if (not has or idStr == nil or CAPI_Pawn == nil) then return; end;
-    FC3Coop_Log("Combat sync kind=" .. tostring(kind) .. " target=" .. tostring(idStr) .. " val=" .. tostring(val));
+    local ent = tonumber(idStr);
+    if (ent == nil or not IsEntityValid(ent)) then return; end;
+    FC3CoopRT.deadApplied[idStr] = true;
+    -- Verified 3-arg order from healthmodifier.lua: (entity, origin, value)
+    if (kind == 2) then
+        if (CAPI_Pawn.DamagePawn ~= nil) then
+            pcall(CAPI_Pawn.DamagePawn, ent, player, 100000);
+        elseif (CAPI_Pawn.SetPawnHealth ~= nil) then
+            pcall(CAPI_Pawn.SetPawnHealth, ent, player, 0);
+        end;
+    elseif (kind == 1 and val ~= nil and val > 0 and CAPI_Pawn.DamagePawn ~= nil) then
+        pcall(CAPI_Pawn.DamagePawn, ent, player, val);
+    elseif (kind == 3 and val ~= nil and val > 0 and CAPI_Pawn.HealPawn ~= nil) then
+        pcall(CAPI_Pawn.HealPawn, ent, player, val);
+    end;
+    FC3Coop_Log("Applied combat sync kind=" .. tostring(kind) .. " target=" .. tostring(idStr) .. " val=" .. tostring(val));
+end;
+
+function FC3Coop_DoMissions()
+    local has, blk, lyr, st = DoConsoleCommand("__coop:pop_mission");
+    if (not has or CMissionManager == nil or CMissionManager.GetInstance == nil) then return; end;
+    local ok, mm = pcall(CMissionManager.GetInstance);
+    if (not ok or mm == nil or mm.SetMBlockLayerStateById == nil) then return; end;
+    FC3CoopRT.applyingMission = true;
+    pcall(mm.SetMBlockLayerStateById, mm, blk, lyr, st);
+    FC3CoopRT.applyingMission = false;
+    FC3Coop_Log("Applied mission layer sync blk=" .. tostring(blk) .. " lyr=" .. tostring(lyr) .. " st=" .. tostring(st));
+end;
+
+function FC3Coop_DoWorldProgress()
+    local has, kind, idStr = DoConsoleCommand("__coop:pop_world_progress");
+    if (not has or idStr == nil) then return; end;
+    local ent = tonumber(idStr);
+    if (ent == nil or ent == 0) then return; end;
+    if (kind == 2 and HideRadioTowerObjectiveMarker ~= nil) then
+        pcall(HideRadioTowerObjectiveMarker, ent, true);
+    elseif (kind == 3 and IsEntityValid(ent) and CAPI_Entity.IsEntityLoaded(ent)) then
+        pcall(CAPI_Entity.RemoveEntity, ent);
+    end;
+    FC3Coop_Log("Applied WorldProgress kind=" .. tostring(kind) .. " ent=" .. tostring(idStr));
 end;
 
 function FC3Coop_Tick()
     local s = FC3CoopRT;
     s.ticks = s.ticks + 1;
     FC3Coop_HookCutscenes();
+    FC3Coop_HookMissions();
     FC3Coop_DoCutsceneSkip();
+    FC3Coop_DoMissions();
+    FC3Coop_DoWorldProgress();
     if (GetLocalPlayerId == nil or CAPI_Entity == nil) then return; end;
     local player = GetLocalPlayerId();
     if (player == nil or player == GetInvalidEntityId() or not CAPI_Entity.IsEntityLoaded(player)) then
         return;
     end;
+    FC3Coop_HookCombatEvents(player);
     s.px = CAPI_Entity.GetEntityPosition(player, 0);
     s.py = CAPI_Entity.GetEntityPosition(player, 1);
     s.pz = CAPI_Entity.GetEntityPosition(player, 2);
     FC3Coop_PublishLocal(player);
     FC3Coop_SyncTime();
     FC3Coop_DoCombat(player);
-    -- Wait 3 seconds (60 ticks at 20 Hz) after world load before spawning remote bodies
-    if (s.ticks < 60) then return; end;
+    -- Wait ~3 seconds (180 ticks at 60 Hz) after world load before spawning remote bodies
+    if (s.ticks < 180) then return; end;
     local _, _, _, radius = DoConsoleCommand("__coop:info");
     radius = radius or 110;
     s.maxDistSq = radius * radius;
@@ -503,7 +621,8 @@ function FC3Coop_Tick()
     end;
 end;
 
-FC3Coop_Log("Direct native Lua runtime initialized");
+DoConsoleCommand("__coop:register_tick", FC3Coop_Tick);
+FC3Coop_Log("FC3 Campaign Co-op 2.0 native Lua runtime initialized (zero-recompile tick registered)");
 )LUA";
 
 int run_lua_string_seh(
@@ -588,6 +707,63 @@ int run_lua_string_seh(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (err_buf && err_buf_sz > 1) {
             std::strncpy(err_buf, "SEH exception during Lua exec", err_buf_sz - 1);
+            err_buf[err_buf_sz - 1] = '\0';
+        }
+        return -2;
+    }
+}
+
+int call_cached_lua_fn_seh(
+    void* L,
+    uintptr_t fn_pcall,
+    uintptr_t fn_f_call,
+    void* fn_gc,
+    int fn_tt,
+    char* err_buf,
+    size_t err_buf_sz) {
+    if (err_buf && err_buf_sz > 0) err_buf[0] = '\0';
+    __try {
+        if (!L || !fn_pcall || !fn_f_call || !fn_gc || fn_tt != LUA_TFUNCTION_TAG) return -1;
+
+        auto** top_slot = reinterpret_cast<LuaTValue**>(reinterpret_cast<uint8_t*>(L) + 0x08);
+        LuaTValue* saved_top = *top_slot;
+        LuaTValue* func_slot = saved_top;
+        func_slot->v.gc = fn_gc;
+        func_slot->tt = fn_tt;
+        *top_slot = func_slot + 1;
+
+        auto* stack_base = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(L) + 0x20);
+        ptrdiff_t old_top = reinterpret_cast<uint8_t*>(func_slot) - stack_base;
+
+        LuaCallS cs{};
+        cs.func = func_slot;
+        cs.nresults = 0;
+        LuaCallS* cs_ptr = &cs;
+
+        int call_rc = 0;
+        __asm {
+            push old_top
+            push cs_ptr
+            push fn_f_call
+            xor edx, edx
+            mov eax, L
+            call fn_pcall
+            add esp, 12
+            mov call_rc, eax
+        }
+
+        if (call_rc != 0) {
+            LuaTValue* cur_top = *top_slot;
+            if (cur_top > saved_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
+                std::strncpy(err_buf, reinterpret_cast<const char*>(cur_top[-1].v.gc) + 0x10, err_buf_sz - 1);
+                err_buf[err_buf_sz - 1] = '\0';
+            }
+        }
+        *top_slot = saved_top;
+        return call_rc;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (err_buf && err_buf_sz > 1) {
+            std::strncpy(err_buf, "SEH exception during direct Lua closure call", err_buf_sz - 1);
             err_buf[err_buf_sz - 1] = '\0';
         }
         return -2;
@@ -767,12 +943,20 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
     bc.player_pos[2] = pos.z;
     bc.local_slot = net_ ? net_->local_slot() : 0;
     bc.peer_count = net_ ? static_cast<uint8_t>(net_->connected_peer_count()) : 0;
+    bc.is_host = cfg_.is_host ? 1 : 0;
+    bc.is_connected = (net_ && net_->is_connected()) ? 1 : 0;
+    if (net_ && (ticks % 30 == 1)) {
+        const NetworkMetrics nm = net_->get_metrics();
+        bc.rtt_ms = nm.rtt_ms;
+        bc.packet_loss_pct = nm.packet_loss_pct;
+    }
+    bc.lua_error_count = lua_error_count_;
     update_crash_breadcrumb(bc);
 
     const uint64_t now_ms = GetTickCount64();
 
-    // Transmit local player transform at 20 Hz (50 ms) over UDP without touching disk
-    if (net_ && player_loaded && !is_paused && (now_ms - last_net_send_ms_) >= 50) {
+    // Transmit local player transform at 30 Hz (~33 ms) over unreliable sequenced UDP channel
+    if (net_ && player_loaded && !is_paused && (now_ms - last_net_send_ms_) >= 33) {
         last_net_send_ms_ = now_ms;
         const float horiz_speed_sq = vel.x * vel.x + vel.y * vel.y;
         uint8_t flags = static_cast<uint8_t>(PTF_LOADED | local_extra_flags_);
@@ -798,27 +982,37 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
         net_->publish_local_transform(tf);
     }
 
-    // Drive 4-player remote body smooth interpolation + F9 teleport + cutscene skip at 20 Hz (50 ms)
-    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 50) {
+    // Drive smooth SnapshotBuffer remote body sync at full framerate (up to ~100 Hz, >= 10 ms)
+    // Uses zero-recompile direct closure invocation once FC3Coop_Tick is registered.
+    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 10) {
         last_lua_tick_ms_ = now_ms;
         void* L = read_lua_state_seh(pp_lua_mgr_);
         if (L) {
             char err_buf[256] = {};
             if (L != last_lua_state_) {
+                cached_tick_gc_ = nullptr;
+                cached_tick_tt_ = 0;
                 int rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
                                             kCoopBootstrapLua, "@fc3coop_init", err_buf, sizeof(err_buf));
                 if (rc == 0) {
                     last_lua_state_ = L;
-                    log_msg("[LuaExec] Bootstrapped direct 4-player Lua runtime on L=0x%08X",
-                            static_cast<unsigned>(reinterpret_cast<uintptr_t>(L)));
+                    log_msg("[LuaExec] Bootstrapped v2.0 Lua runtime on L=0x%08X (direct_tick=%d)",
+                            static_cast<unsigned>(reinterpret_cast<uintptr_t>(L)),
+                            (cached_tick_gc_ && cached_tick_tt_ == LUA_TFUNCTION_TAG) ? 1 : 0);
                 } else if (lua_error_count_ < 10) {
                     ++lua_error_count_;
                     log_msg("[LuaExec] Bootstrap error rc=%d: %s", rc, err_buf[0] ? err_buf : "<no msg>");
                 }
             } else {
-                int rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                int rc = 0;
+                if (cached_tick_gc_ && cached_tick_tt_ == LUA_TFUNCTION_TAG) {
+                    rc = call_cached_lua_fn_seh(L, fn_lua_pcall_, fn_lua_f_call_,
+                                                cached_tick_gc_, cached_tick_tt_, err_buf, sizeof(err_buf));
+                } else {
+                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
                                             "if FC3Coop_Tick then FC3Coop_Tick() end", "@fc3coop_tick",
                                             err_buf, sizeof(err_buf));
+                }
                 if (rc != 0 && lua_error_count_ < 10) {
                     ++lua_error_count_;
                     log_msg("[LuaExec] Tick error rc=%d: %s", rc, err_buf[0] ? err_buf : "<no msg>");
@@ -846,6 +1040,87 @@ int EngineBridge::on_lua_console_command(void* L) {
 
     const char* sub = cmd + 7;
 
+    if (std::strcmp(sub, "register_tick") == 0) {
+        auto* top = *reinterpret_cast<LuaTValue* const*>(reinterpret_cast<const uint8_t*>(L) + 0x08);
+        auto* base = *reinterpret_cast<LuaTValue* const*>(reinterpret_cast<const uint8_t*>(L) + 0x0C);
+        if (base && top && (base + 1) < top && base[1].tt == LUA_TFUNCTION_TAG && base[1].v.gc) {
+            cached_tick_gc_ = base[1].v.gc;
+            cached_tick_tt_ = base[1].tt;
+            lua_push_bool(L, true);
+            return 1;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "mission_layer:", 14) == 0 && net_) {
+        unsigned long blk = 0, lyr = 0;
+        int st = 0;
+        if (net_->is_host() && std::sscanf(sub + 14, "%lu:%lu:%d", &blk, &lyr, &st) == 3) {
+            MissionStatePayload ms{};
+            ms.event_id = 0; // auto-assigned monotonically by CoopNet
+            ms.mission_hash = static_cast<uint32_t>(blk);
+            ms.stage_hash = static_cast<uint32_t>(lyr);
+            ms.state = static_cast<uint8_t>(st & 0xFF);
+            net_->broadcast_mission(ms);
+            lua_push_bool(L, true);
+            return 1;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "pop_mission") == 0 && net_) {
+        MissionStatePayload ms{};
+        if (!net_->is_host() && net_->consume_mission_event(ms)) {
+            lua_push_bool(L, true);
+            lua_push_float(L, static_cast<float>(ms.mission_hash));
+            lua_push_float(L, static_cast<float>(ms.stage_hash));
+            lua_push_float(L, static_cast<float>(ms.state));
+            return 4;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "world_progress:", 15) == 0 && net_) {
+        int kind = 0;
+        unsigned long long item_id = 0;
+        if (std::sscanf(sub + 15, "%d:%llu", &kind, &item_id) == 2) {
+            WorldProgressPayload wp{};
+            wp.kind = static_cast<uint8_t>(kind & 0xFF);
+            wp.item_hash = static_cast<uint32_t>((item_id ^ (item_id >> 32)) & 0xFFFFFFFFULL);
+            wp.value = 1;
+            wp.entity_id = static_cast<uint64_t>(item_id);
+            net_->broadcast_world_progress(wp);
+            log_msg("[EngineBridge] Broadcast reliable WorldProgress kind=%u ent=%llu", wp.kind, item_id);
+            lua_push_bool(L, true);
+            return 1;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "pop_world_progress") == 0 && net_ && fn_lua_pushstring_esi_) {
+        WorldProgressPayload wp{};
+        if (!net_->is_host() && net_->consume_world_progress(wp)) {
+            char id_str[32] = {};
+            std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(wp.entity_id));
+            lua_push_bool(L, true);
+            lua_push_float(L, static_cast<float>(wp.kind));
+            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            return 3;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "request_tether") == 0) {
+        if (director_) director_->request_tether();
+        lua_push_bool(L, true);
+        return 1;
+    }
+
     if (std::strcmp(sub, "ping") == 0) {
         lua_push_float(L, static_cast<float>(COOP_PROTO_VER));
         return 1;
@@ -862,6 +1137,20 @@ int EngineBridge::on_lua_console_command(void* L) {
             return 5;
         }
         lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "cutscene_start:", 15) == 0 && net_) {
+        const uint32_t seq_hash = static_cast<uint32_t>(std::strtoul(sub + 15, nullptr, 10));
+        net_->reset_cutscene_votes();
+        if (net_->is_host()) {
+            CutscenePayload cs{};
+            cs.action = 1; // START
+            cs.sequence_hash = seq_hash;
+            net_->broadcast_cutscene(cs);
+            log_msg("[EngineBridge] Host started cutscene seq=%u -> broadcast reliable CutsceneCtrl(START).", seq_hash);
+        }
+        lua_push_bool(L, true);
         return 1;
     }
 
@@ -961,33 +1250,34 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
+    if (std::strcmp(sub, "net_stats") == 0) {
+        NetworkMetrics nm = net_ ? net_->get_metrics() : NetworkMetrics{};
+        lua_push_float(L, nm.rtt_ms);
+        lua_push_float(L, nm.jitter_ms);
+        lua_push_float(L, nm.packet_loss_pct);
+        lua_push_float(L, static_cast<float>(nm.retransmits));
+        return 4;
+    }
+
     if (std::strncmp(sub, "peer_pos:", 9) == 0) {
-        // Lightweight 6-value dead-reckoned query (keeps Dunia 2 Lua 5.1 register count <= 7)
+        // Lightweight 6-value SnapshotBuffer-interpolated query (keeps Dunia 2 Lua 5.1 register count <= 7)
         const int slot = std::atoi(sub + 9);
-        RemotePlayerState st{};
         const uint64_t now = GetTickCount64();
         const bool local_self = net_ && (static_cast<int>(net_->local_slot()) == slot);
+        InterpolatedPlayerState interp{};
         const bool ok = net_ && !local_self && slot >= 0 && slot < static_cast<int>(MAX_COOP_PLAYERS) &&
-                        net_->get_player_state(static_cast<uint8_t>(slot), st) &&
-                        (st.transform.flags & PTF_LOADED) != 0 &&
-                        (now - st.last_update_ms) <= PEER_TIMEOUT_MS;
+                        net_->sample_interpolated_player(static_cast<uint8_t>(slot), now, interp) &&
+                        interp.valid && (interp.flags & PTF_LOADED) != 0;
         if (!ok) {
             lua_push_bool(L, false);
             return 1;
         }
-        // Velocity dead-reckoning between 20 Hz UDP packets (capped at 120 ms to prevent overshoot)
-        const float age_s = (now > st.last_update_ms)
-            ? std::fmin(static_cast<float>(now - st.last_update_ms) * 0.001f, 0.12f)
-            : 0.0f;
-        const float px = st.transform.pos[0] + st.transform.vel[0] * age_s;
-        const float py = st.transform.pos[1] + st.transform.vel[1] * age_s;
-        const float pz = st.transform.pos[2] + st.transform.vel[2] * age_s;
         lua_push_bool(L, true);
-        lua_push_float(L, px);
-        lua_push_float(L, py);
-        lua_push_float(L, pz);
-        lua_push_float(L, st.transform.angles[2]); // yaw in radians
-        lua_push_float(L, static_cast<float>(st.transform.stance));
+        lua_push_float(L, interp.pos[0]);
+        lua_push_float(L, interp.pos[1]);
+        lua_push_float(L, interp.pos[2]);
+        lua_push_float(L, interp.angles[2]); // shortest-arc interpolated yaw in radians
+        lua_push_float(L, static_cast<float>(interp.stance));
         return 6;
     }
 

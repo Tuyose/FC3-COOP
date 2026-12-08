@@ -44,6 +44,8 @@ private:
     void* const* pp_entity_mgr_ = nullptr;
     void* const* pp_lua_mgr_ = nullptr;
     void* last_lua_state_ = nullptr;
+    void* cached_tick_gc_ = nullptr;
+    int cached_tick_tt_ = 0;
     uint64_t last_lua_tick_ms_ = 0;
     uint32_t lua_error_count_ = 0;
 

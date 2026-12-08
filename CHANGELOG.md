@@ -1,0 +1,54 @@
+# Changelog — Far Cry 3 Campaign Co-op
+
+## v2.0.0-alpha.3 (Phase 2b/5 Vehicle & Cutscene Sync + 78-Mission Matrix + GUI 2.0) — 2026-12-08
+- **Vehicle & Cutscene Lifecycle Sync (`src/engine_bridge.cpp`):**
+  - Added `CAPI_Pawn.GetPawnVehicle` detection in `FC3Coop_PublishLocal` (`PTF_IN_VEHICLE`).
+  - Wired `StartCinematicSequenceWithMetaId` to emit `__coop:cutscene_start:<seq>`, resetting skip votes and reliably broadcasting `CutsceneCtrl(START)` from Host to Guests.
+- **Complete 78-Mission Campaign Compatibility Matrix (`docs/MISSION_COMPATIBILITY.md`):**
+  - Generated directly from all 78 unpacked `work/fc3_main/domino/user/fc3/fc3_mainmissions/` directories, classifying cinematics, vehicles, QTEs, checkpoints/layers, and co-op risk (`High=1, Med=19, Low=58`), all honestly marked `Unverified` pending live 2-player playthroughs.
+- **Launcher GUI 2.0 (`tools/fc3_coop_gui.pyw`, `tools/fc3_updater.py`):**
+  - Bumped `APP_VERSION` to `2.0.0-alpha.3`.
+  - Added **Test Host (UDP)** Protocol v3 reachability & RTT probe (sends clean `Disconnect` immediately so no host slot is leaked).
+  - Added live session status bar reading peer count, slot, and F10 RTT/loss telemetry from `bin/fc3_coop.log`.
+- **Verification:** `dinput8.dll` (`376,832` bytes), 16/16 native tests, and 9/9 Python tests passing.
+
+## v2.0.0-alpha.2 (Phase 2 Zero-Recompile Tick + Phase 3 Live Combat & Mission Hooks) — 2026-12-08
+- **Verified Engine RE Documentation (`docs/ENGINE_REVERSE_ENGINEERING.md`):** Documented exact argument orders and live event names verified against unpacked `work/fc3_main/domino/system/` Lua boxes.
+- **Zero-Recompile 30 Hz Direct Closure Tick (`src/engine_bridge.h/.cpp`):**
+  - Replaced per-tick `luaD_protectedparser` string recompilation with direct `LClosure` caching (`__coop:register_tick` + `call_cached_lua_fn_seh`), eliminating 30 Hz Lua GC churn on both DX9 and DX11.
+- **Phase 2 Remote Player Improvements (`src/engine_bridge.cpp`):**
+  - Removed double-smoothing lag in `FC3Coop_StepPos` so `SnapshotBuffer`'s cubic Hermite interpolation drives remote positions directly with terrain ground-Z blending.
+  - Configured spawned remote pawns as Blue army (`SwitchArmy(ent, 0)`), allied with Blue (`SetAlliedWithArmyMask(ent, 1)`), hostile to Red (`SetHostileWithArmyMask(ent, 2)`), and invincible to stray local hits (`CFCXCountersComponent_SetInvincible`).
+- **Phase 3 Automatic Live Combat & Mission Sync (`src/engine_bridge.cpp`, `src/coop_net.h/.cpp`):**
+  - Fixed `CAPI_Pawn.DamagePawn`, `HealPawn`, and `SetPawnHealth` to the verified 3-arg order `(entity, origin, value)` from `healthmodifier.lua`.
+  - Registered live `CEntityGroupManager_GetInstance():RegisterScriptEvent` listeners for `"Die"` (automatic kill relay with feedback-loop deduplication) and `"CFCXWeaponShootEvent"` (broadcasts `PTF_FIRING`).
+  - Hooked `CMissionManager.GetInstance().SetMBlockLayerStateById` to reliably broadcast mission layer state transitions (`__coop:mission_layer:` -> `CoopNet::broadcast_mission` -> `__coop:pop_mission` with `event_id` deduplication).
+- **Testing (`tests/fc3_net_test.cpp`):** Added reliable `MissionState` queue & duplicate `event_id` rejection test; verified `dinput8.dll` (`375,808` bytes), 16/16 native tests, and 9/9 Python tests passing.
+
+## v2.0.0-alpha.1 (Phase 0 Audit + Phase 1 Multiplayer Foundation) — 2026-12-08
+- **Baseline preserved:** Tagged `v0.7.1-baseline` at commit `223dfd4` before architectural overhaul.
+- **Forensic audit & 2.0 design:** Added `docs/ARCHITECTURE_AUDIT.md` and `docs/ARCHITECTURE.md` comparing Architectures A–D against verified Patch 1.06 `FC3.dll` / `FC3_d3d11.dll` and unpacked `work/fc3_main` evidence.
+- **Protocol v3 & Dual-Channel Reliable Transport (`src/networking/protocol.h`, `reliable_channel.h/.cpp`, `coop_net.h/.cpp`):**
+  - 24-byte wire header with `flags` (`PKT_FLAG_RELIABLE`, `PKT_FLAG_ACK_ONLY`), 16-bit sequence numbers, 32-bit selective-ACK bitfields (`ack` / `ack_bits`), and sender timestamps.
+  - Jacobson/Karels SRTT + RTTVAR adaptive retransmission timeout (RTO), 64-sequence duplicate rejection window, and stale out-of-order unreliable snapshot dropping.
+  - Reliable delivery for `Roster`, `MissionState` (with `event_id` deduplication), `WorldProgress`, `WorldTime`, `ActionReq`, `EntityDeath`, `CutsceneCtrl`, `CutsceneVote`, `CutsceneSkipExec`, `TetherPos`, and mid-game rejoin catch-up.
+  - Clean `Disconnect` packet for immediate peer slot release without waiting 8 seconds for timeout.
+  - Periodic `Ping`/`Pong` RTT, jitter, packet loss, and retransmit telemetry (`CoopNet::get_metrics()`, F10 status, `__coop:net_stats`, crash breadcrumbs).
+  - Lock-free `sendto` dispatch (never performs socket I/O while holding `mtx_`).
+- **Snapshot Interpolation Engine (`src/movement/snapshot_buffer.h/.cpp`):**
+  - Timestamped 32-snapshot ring buffer with adaptive jitter-based interpolation delay (`45–180 ms`).
+  - Cubic Hermite position interpolation, shortest-arc radian yaw interpolation (`±π` wrap-safe), teleport discontinuity snapping (> 15 m), and bounded damped extrapolation (≤ 120 ms).
+  - Upgraded local transform publish rate from 20 Hz to 30 Hz and wired `__coop:peer_pos` to `SnapshotBuffer`.
+- **Atomic Checksummed Save System (`src/persistence/save_store.h/.cpp`, `director.cpp`):**
+  - Versioned JSON schema (`format_version: 2`) with FNV-1a integrity checksum, atomic write-to-temp (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`), rolling `.bak` backup, and automatic corruption recovery on load.
+  - Wired `Director::load_personal_profile()` to actually parse and restore host world progress, dead entities, world time, and mission state into `CoopNet`.
+  - Added foreground-window guard (`GetForegroundWindow`) so F7/F8/F9/F10 hotkeys only fire when Far Cry 3 is focused.
+- **Engine Bridge & Live Combat/AI Foundations (`src/engine_bridge.cpp`):**
+  - Replaced stub `FC3Coop_DoCombat` with real `CAPI_Pawn.DamagePawn` / `SetPawnHealth` / `HealPawn` execution.
+  - Added `CAPI_NPC.SetAlliedWithArmyMask` on remote player pawn acquisition so remote players are allied with Jason and recognized by enemies.
+  - Updated `tools/player2_controller.py` to Protocol v3.
+- **Expanded 32-bit Native Verification (`tests/fc3_net_test.cpp`):**
+  - Verified 33% packet-loss retransmit convergence, duplicate & stale filtering, Hermite/yaw-wrap/extrapolation/teleport `SnapshotBuffer`, atomic `SaveStore` `.bak` corruption recovery, clean `Disconnect`, reliable rejoin catch-up, and 4-player stress burst.
+
+## v0.7.1 — 2026-12-08
+- Fixed Lua GC crash (zero per-tick closures via direct pcall, 20 Hz tick, 3s post-load settle delay).

@@ -1,6 +1,6 @@
-# Far Cry 3 — 4-Player Campaign Co-op (`v0.6.0`)
+# Far Cry 3 — Campaign Co-op 2.0 (`v2.0.0-alpha.3`)
 
-Host-authoritative **4-player co-op mod** for the original **Far Cry 3** solo campaign (`fc3_main`, Patch 1.06, DX9 & DX11) — packaged as a single self-updating Windows app.
+Host-authoritative **Campaign Co-op 2.0** for the original **Far Cry 3** solo campaign (`fc3_main`, Patch 1.06, DX9 & DX11) — 2-player-first cooperative campaign architecture (wire-ready up to 4 players), packaged as a single self-updating Windows app.
 
 ## Download & Play (No Python or .NET Needed)
 1. Download **`FC3_Campaign_Coop.exe`** from the [Latest Release](https://github.com/sockmilk1/FC3-Campaign-Coop/releases/latest).
@@ -19,10 +19,12 @@ Host-authoritative **4-player co-op mod** for the original **Far Cry 3** solo ca
 
 ## Architecture
 - `native/fc3_campaign_coop/` — 32-bit x86 `dinput8.dll` proxy (vendored MinHook, zero external build dependencies):
-  - Verified DX9 (`FC3.dll`) & DX11 (`FC3_d3d11.dll`) `CTimer::Update` tick and direct live Dunia 2 Lua 5.1 VM runtime (`≤ 6` locals/fn).
-  - 4-player host-authoritative UDP transport (`CoopNet`, protocol v2, port `47353`): 60 Hz smooth remote interpolation, stance/sprint/dead state sync, consensus cutscene skip voting, 64-bit combat/death relay, shared WorldTime sync, and mid-game rejoin catch-up.
-  - Heap-free unhandled crash reporter (`bin\fc3_coop_crash.log` + `.dmp`) with 4 GB LAA diagnostics.
-- `tools/fc3_coop_gui.pyw`, `tools/fc3_setup.py`, `tools/fc3_updater.py` — All-in-one GUI, instant native installer/restorer, and GitHub Releases SHA-256 auto-updater.
+  - Verified DX9 (`FC3.dll`) & DX11 (`FC3_d3d11.dll`) `CTimer::Update` tick and zero-recompile direct closure invocation on Dunia 2's live Lua 5.1 VM (`≤ 6` locals/fn).
+  - Dual-channel Protocol v3 UDP transport (`CoopNet` + `ReliableChannel`, port `47353`): 30 Hz unreliable sequenced transforms fed into `SnapshotBuffer` (adaptive jitter-buffered cubic Hermite interpolation), plus selective-ACK reliable delivery with RTT/jitter/loss telemetry for combat (`Die` / `DamagePawn`), mission layer sync (`CMissionManager`), cutscene start/skip consensus, world time, and rejoin catch-up.
+  - Atomic versioned `SaveStore` (`format_version: 2`) with FNV-1a checksum and `.bak` corruption recovery.
+  - Heap-free unhandled crash reporter (`bin\fc3_coop_crash.log` + `.dmp`) with 4 GB LAA and live network breadcrumbs.
+- `docs/` — [Architecture Audit](docs/ARCHITECTURE_AUDIT.md), [2.0 Architecture](docs/ARCHITECTURE.md), [Verified Engine RE](docs/ENGINE_REVERSE_ENGINEERING.md), and [78-Mission Compatibility Matrix](docs/MISSION_COMPATIBILITY.md).
+- `tools/fc3_coop_gui.pyw`, `tools/fc3_setup.py`, `tools/fc3_updater.py` — All-in-one GUI with UDP Host reachability probe, live session telemetry, instant native installer/restorer, and GitHub Releases SHA-256 auto-updater.
 - `tools/build_exe.py` & `tools/publish_release.py` — One-command PyInstaller `.exe` packager and GitHub Release publisher.
 - `.github/workflows/release.yml` — Automated Windows CI build & release workflow on `v*` tags.
 

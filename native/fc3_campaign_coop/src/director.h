@@ -24,6 +24,7 @@ public:
 
     void on_packet(const PacketHeader& hdr, const uint8_t* payload, size_t len);
     bool is_in_cutscene() const { return in_cutscene_.load(); }
+    void request_tether();
     bool consume_tether_request(TetherPayload& out);
 
     void save_personal_profile() const;

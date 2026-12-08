@@ -1,10 +1,34 @@
 #include "director.h"
+#include "persistence/save_store.h"
 
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
 
 namespace fc3coop {
+
+namespace {
+
+bool is_game_window_foreground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    return fg_pid == GetCurrentProcessId();
+}
+
+std::wstring sanitize_filename(const std::string& name) {
+    std::wstring out;
+    for (char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(static_cast<wchar_t>(c));
+        }
+    }
+    return out.empty() ? L"Player" : out;
+}
+
+} // namespace
 
 Director::~Director() {
     stop();
@@ -24,7 +48,7 @@ void Director::start(const Config& cfg, CoopNet* net) {
 
     running_.store(true);
     thread_ = std::thread(&Director::hotkey_loop, this);
-    log_msg("[Director] Started (F7=QuickSave, %s=Consensus Cutscene Skip, F9=Teleport-to-Host, F10=Status).",
+    log_msg("[Director] Started v2.0 (F7=Atomic QuickSave, %s=Consensus Cutscene Skip, F9=Teleport-to-Host, F10=Net/Session Status).",
             cfg_.cutscene_skip_key.c_str());
 }
 
@@ -67,7 +91,7 @@ void Director::on_packet(const PacketHeader& hdr, const uint8_t* payload, size_t
             std::memcpy(&cs, payload, sizeof(cs));
             if (cs.action == 1) {
                 in_cutscene_.store(true);
-                log_msg("[Director] Host entered cutscene/QTE 0x%08X -> Client spectator/freeze engaged.", cs.sequence_hash);
+                log_msg("[Director] Host entered cutscene/QTE 0x%08X -> Client coordinated state engaged.", cs.sequence_hash);
             } else {
                 in_cutscene_.store(false);
                 std::lock_guard<std::mutex> lock(mtx_);
@@ -85,7 +109,8 @@ void Director::on_packet(const PacketHeader& hdr, const uint8_t* payload, size_t
                 std::lock_guard<std::mutex> lock(mtx_);
                 profile_.last_mission_hash = ms.mission_hash;
             }
-            log_msg("[Director] Mission 0x%08X stage 0x%08X state=%u synced.", ms.mission_hash, ms.stage_hash, ms.state);
+            log_msg("[Director] Reliable Mission event#%u: mission=0x%08X stage=0x%08X state=%u",
+                    ms.event_id, ms.mission_hash, ms.stage_hash, ms.state);
         }
         break;
     case PacketType::WorldProgress:
@@ -96,11 +121,20 @@ void Director::on_packet(const PacketHeader& hdr, const uint8_t* payload, size_t
                 std::lock_guard<std::mutex> lock(mtx_);
                 completed_items_.insert(wp.item_hash);
             }
-            log_msg("[Director] Shared world progress kind=%u hash=0x%08X val=%u", wp.kind, wp.item_hash, wp.value);
+            log_msg("[Director] Reliable WorldProgress kind=%u hash=0x%08X val=%u", wp.kind, wp.item_hash, wp.value);
         }
         break;
     default:
         break;
+    }
+}
+
+void Director::request_tether() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!cfg_.is_host && has_host_pos_) {
+        tether_requested_ = true;
+        log_msg("[Director] Auto-tether to Host queued after respawn -> (%.2f, %.2f, %.2f)",
+                last_host_pos_.x, last_host_pos_.y, last_host_pos_.z);
     }
 }
 
@@ -113,74 +147,116 @@ bool Director::consume_tether_request(TetherPayload& out) {
 }
 
 void Director::save_personal_profile() const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    // Sanitize player name for filename and escape for JSON
-    std::wstring safe_name;
-    std::string json_name;
-    for (char c : cfg_.player_name) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-            safe_name.push_back(static_cast<wchar_t>(c));
-        }
-        if (c == '"' || c == '\\') {
-            json_name.push_back('\\');
-            json_name.push_back(c);
-        } else if (static_cast<unsigned char>(c) >= 0x20) {
-            json_name.push_back(c);
-        }
-    }
-    if (safe_name.empty()) safe_name = L"Player";
-    if (json_name.empty()) json_name = "Player";
+    PersonalProfileData prof{};
+    CampaignSaveData camp{};
+    bool save_camp = false;
 
-    std::wstring profile_path = get_appdata_dir() + L"\\profile_" + safe_name + L".json";
-    if (FILE* fp = _wfopen(profile_path.c_str(), L"w")) {
-        fprintf(fp,
-                "{\n"
-                "  \"player_name\": \"%s\",\n"
-                "  \"money\": %d,\n"
-                "  \"syringes\": %d,\n"
-                "  \"last_mission_hash\": %u,\n"
-                "  \"shared_items_count\": %zu\n"
-                "}\n",
-                json_name.c_str(),
-                profile_.money,
-                profile_.syringes,
-                profile_.last_mission_hash,
-                completed_items_.size());
-        fclose(fp);
-    }
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        prof.player_name = cfg_.player_name;
+        prof.money = profile_.money;
+        prof.syringes = profile_.syringes;
+        prof.last_mission_hash = profile_.last_mission_hash;
+        prof.shared_items_count = static_cast<uint32_t>(completed_items_.size());
 
-    // Host also writes shared campaign_save.json so all 1-4 players resume where they left off
-    if (cfg_.is_host) {
-        std::wstring save_path = get_appdata_dir() + L"\\campaign_save.json";
-        if (FILE* sp = _wfopen(save_path.c_str(), L"w")) {
-            fprintf(sp,
-                    "{\n"
-                    "  \"format_version\": 1,\n"
-                    "  \"host_name\": \"%s\",\n"
-                    "  \"last_mission_hash\": %u,\n"
-                    "  \"has_host_pos\": %s,\n"
-                    "  \"host_pos\": [%.3f, %.3f, %.3f, %.3f],\n"
-                    "  \"completed_items\": [",
-                    json_name.c_str(),
-                    profile_.last_mission_hash,
-                    has_host_pos_ ? "true" : "false",
-                    last_host_pos_.x, last_host_pos_.y, last_host_pos_.z, last_host_pos_.yaw);
-            bool first = true;
+        if (cfg_.is_host) {
+            save_camp = true;
+            camp.host_name = cfg_.player_name;
+            camp.last_mission_hash = profile_.last_mission_hash;
+            camp.has_host_pos = has_host_pos_;
+            camp.host_pos[0] = last_host_pos_.x;
+            camp.host_pos[1] = last_host_pos_.y;
+            camp.host_pos[2] = last_host_pos_.z;
+            camp.host_pos[3] = last_host_pos_.yaw;
             for (uint32_t item : completed_items_) {
-                fprintf(sp, "%s%u", first ? "" : ", ", item);
-                first = false;
+                camp.completed_items.push_back(item);
             }
-            fprintf(sp, "]\n}\n");
-            fclose(sp);
         }
+    }
+
+    if (save_camp && net_) {
+        std::vector<uint32_t> net_items;
+        std::vector<uint64_t> net_dead;
+        WorldTimePayload wt{};
+        bool has_wt = false;
+        MissionStatePayload ms{};
+        bool has_ms = false;
+        net_->export_host_state(net_items, net_dead, wt, has_wt, ms, has_ms);
+        for (uint32_t it : net_items) {
+            bool found = false;
+            for (uint32_t ex : camp.completed_items) {
+                if (ex == it) { found = true; break; }
+            }
+            if (!found) camp.completed_items.push_back(it);
+        }
+        camp.dead_entities = std::move(net_dead);
+        camp.has_world_time = has_wt;
+        camp.world_hour = wt.hour;
+        camp.world_minute = wt.minute;
+        camp.world_second = wt.second;
+        if (has_ms) {
+            camp.last_mission_hash = ms.mission_hash;
+            camp.last_stage_hash = ms.stage_hash;
+            camp.last_mission_state = ms.state;
+        }
+    }
+
+    const std::wstring app_dir = get_appdata_dir();
+    const std::wstring prof_path = app_dir + L"\\profile_" + sanitize_filename(cfg_.player_name) + L".json";
+    SaveStore::save_profile(prof_path, prof);
+
+    if (save_camp) {
+        const std::wstring save_path = app_dir + L"\\campaign_save.json";
+        SaveStore::save_campaign(save_path, camp);
     }
 }
 
 void Director::load_personal_profile() {
-    std::wstring save_path = get_appdata_dir() + L"\\campaign_save.json";
-    if (FILE* sp = _wfopen(save_path.c_str(), L"r")) {
-        fclose(sp);
-        log_msg("[Director] Found existing shared campaign_save.json (ready for resume).");
+    const std::wstring app_dir = get_appdata_dir();
+    const std::wstring prof_path = app_dir + L"\\profile_" + sanitize_filename(cfg_.player_name) + L".json";
+    PersonalProfileData prof{};
+    if (SaveStore::load_profile(prof_path, prof)) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        profile_.money = prof.money;
+        profile_.syringes = prof.syringes;
+        profile_.last_mission_hash = prof.last_mission_hash;
+        log_msg("[Director] Loaded personal profile '%s' (mission=0x%08X, money=%d, syringes=%d).",
+                prof.player_name.c_str(), prof.last_mission_hash, prof.money, prof.syringes);
+    }
+
+    const std::wstring save_path = app_dir + L"\\campaign_save.json";
+    CampaignSaveData camp{};
+    bool used_backup = false;
+    if (SaveStore::load_campaign(save_path, camp, &used_backup)) {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            profile_.last_mission_hash = camp.last_mission_hash;
+            if (camp.has_host_pos) {
+                last_host_pos_.x = camp.host_pos[0];
+                last_host_pos_.y = camp.host_pos[1];
+                last_host_pos_.z = camp.host_pos[2];
+                last_host_pos_.yaw = camp.host_pos[3];
+                has_host_pos_ = true;
+            }
+            for (uint32_t item : camp.completed_items) {
+                completed_items_.insert(item);
+            }
+        }
+        if (cfg_.is_host && net_) {
+            WorldTimePayload wt{camp.world_hour, camp.world_minute, camp.world_second};
+            MissionStatePayload ms{0, camp.last_mission_hash, camp.last_stage_hash, camp.last_mission_state};
+            net_->import_host_state(
+                camp.completed_items,
+                camp.dead_entities,
+                camp.has_world_time ? &wt : nullptr,
+                (camp.last_mission_hash != 0) ? &ms : nullptr);
+        }
+        log_msg("[Director] Restored shared campaign_save.json%s (v%u, mission=0x%08X, items=%zu, dead=%zu).",
+                used_backup ? " [FROM .bak RECOVERY]" : "",
+                camp.format_version,
+                camp.last_mission_hash,
+                camp.completed_items.size(),
+                camp.dead_entities.size());
     }
 }
 
@@ -198,6 +274,13 @@ void Director::hotkey_loop() {
             save_personal_profile();
         }
 
+        // Only process hotkeys when Far Cry 3 is the foreground window
+        if (!is_game_window_foreground()) {
+            f7_prev = skip_prev = f9_prev = f10_prev = false;
+            Sleep(50);
+            continue;
+        }
+
         const bool f7_now = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
         const bool skip_now = cfg_.cutscene_skip_vk != 0 &&
                               ((GetAsyncKeyState(static_cast<int>(cfg_.cutscene_skip_vk)) & 0x8000) != 0);
@@ -206,7 +289,7 @@ void Director::hotkey_loop() {
 
         if (f7_now && !f7_prev) {
             save_personal_profile();
-            log_msg("[Director] F7 Quick-Saved campaign_save.json & personal profile.");
+            log_msg("[Director] F7 Atomic Quick-Saved campaign_save.json & personal profile.");
         }
 
         if (skip_now && !skip_prev && net_) {
@@ -228,11 +311,20 @@ void Director::hotkey_loop() {
 
         if (f10_now && !f10_prev) {
             uint8_t voted = 0, req = 0;
-            if (net_) net_->get_cutscene_vote_status(voted, req);
-            log_msg("[Director] F10 Status: role=%s slot=%u peers=%zu in_cutscene=%d skip_votes=%u/%u",
+            NetworkMetrics nm{};
+            if (net_) {
+                net_->get_cutscene_vote_status(voted, req);
+                nm = net_->get_metrics();
+            }
+            log_msg("[Director] F10 Status: role=%s slot=%u peers=%zu rtt=%.1fms jitter=%.1fms loss=%.1f%% retx=%u inflight=%u cutscene=%d votes=%u/%u",
                     cfg_.is_host ? "HOST" : "CLIENT",
                     net_ ? net_->local_slot() : 0,
                     net_ ? net_->connected_peer_count() : 0,
+                    nm.rtt_ms,
+                    nm.jitter_ms,
+                    nm.packet_loss_pct,
+                    nm.retransmits,
+                    nm.reliable_in_flight,
                     in_cutscene_.load() ? 1 : 0,
                     voted, req);
         }

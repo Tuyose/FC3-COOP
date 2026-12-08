@@ -18,6 +18,9 @@ add_library(dinput8 SHARED
     src/main.cpp
     src/config.cpp
     src/crash_handler.cpp
+    src/networking/reliable_channel.cpp
+    src/movement/snapshot_buffer.cpp
+    src/persistence/save_store.cpp
     src/coop_net.cpp
     src/director.cpp
     src/engine_bridge.cpp
@@ -54,10 +57,13 @@ set_target_properties(dinput8 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
-# Standalone 32-bit x86 4-player UDP loopback & EntityId test harness
+# Standalone 32-bit x86 unit + integration test suite (ReliableChannel, SnapshotBuffer, SaveStore, CoopNet v3)
 add_executable(fc3_net_test
     tests/fc3_net_test.cpp
     src/config.cpp
+    src/networking/reliable_channel.cpp
+    src/movement/snapshot_buffer.cpp
+    src/persistence/save_store.cpp
     src/coop_net.cpp
 )
 
