@@ -292,11 +292,12 @@ function FC3Coop_DoCutsceneSkip()
     if (not want) then return; end;
     local s = FC3CoopRT;
     if (s.csEnt ~= nil and s.csSeq ~= nil and GetSequenceManager ~= nil) then
-        pcall(function() GetSequenceManager():SkipCinematicSequence(s.csEnt, s.csSeq); end);
+        local ok, sm = pcall(GetSequenceManager);
+        if (ok and sm ~= nil) then pcall(sm.SkipCinematicSequence, sm, s.csEnt, s.csSeq); end;
         s.csEnt, s.csSeq = nil, nil;
     end;
     if (CAPI_Cinema ~= nil and CAPI_Cinema.StopFullscreenVideo ~= nil) then
-        pcall(function() CAPI_Cinema.StopFullscreenVideo(); end);
+        pcall(CAPI_Cinema.StopFullscreenVideo);
     end;
     FC3Coop_Log("Consensus cutscene skip executed (" .. tostring(voters) .. "/" .. tostring(req) .. " players voted)");
 end;
@@ -305,9 +306,9 @@ function FC3Coop_DoTether(player)
     local want, hx, hy, hz = DoConsoleCommand("__coop:pop_tether");
     if (not want or hx == nil or hy == nil or hz == nil) then return; end;
     local dest = { hx + 1.5, hy, hz + 0.25 };
-    local ok = pcall(function() CAPI_Entity.TeleportEntityPos(player, dest, true); end);
+    local ok = pcall(CAPI_Entity.TeleportEntityPos, player, dest, true);
     if (not ok) then
-        pcall(function() CAPI_Entity.SetEntityPositionVec3(player, dest); end);
+        pcall(CAPI_Entity.SetEntityPositionVec3, player, dest);
     end;
     FC3CoopRT.px, FC3CoopRT.py, FC3CoopRT.pz = dest[1], dest[2], dest[3];
     FC3Coop_Log("F9 teleported local player to host (" .. string.format("%.1f, %.1f, %.1f", hx, hy, hz) .. ")");
@@ -317,7 +318,7 @@ function FC3Coop_ClearPeer(slot)
     local p = FC3CoopRT.peers[slot];
     if (p and p.entity ~= nil) then
         if (IsEntityValid(p.entity)) then
-            pcall(function() CAPI_Entity.RemoveEntity(p.entity); end);
+            pcall(CAPI_Entity.RemoveEntity, p.entity);
         end;
         FC3CoopRT.peers[slot] = nil;
         FC3Coop_Log("Removed body for disconnected slot " .. slot);
@@ -349,7 +350,7 @@ function FC3Coop_AcquirePeer(slot, p, ent)
     local s = FC3CoopRT;
     if (p.acquired or (p.acquireTick ~= nil and s.ticks - p.acquireTick < 20)) then return; end;
     p.acquireTick = s.ticks;
-    local ok, res = pcall(function() return CAPI_AI.AcquireControl(ent, true); end);
+    local ok, res = pcall(CAPI_AI.AcquireControl, ent, true);
     p.acquired = ok and res == true;
     if (p.acquired) then
         FC3Coop_Log("Slot " .. slot .. " body loaded & AI control acquired");
@@ -370,9 +371,9 @@ function FC3Coop_StepPos(p, ent, pos)
     if (d2 > 25.0) then
         p.cx, p.cy, p.cz = pos[1], pos[2], tz;
     elseif (d2 > 0.0004) then
-        p.cx = p.cx + dx * 0.22;
-        p.cy = p.cy + dy * 0.22;
-        p.cz = p.cz + dz * 0.22;
+        p.cx = p.cx + dx * 0.45;
+        p.cy = p.cy + dy * 0.45;
+        p.cz = p.cz + dz * 0.45;
     end;
     return { p.cx, p.cy, p.cz };
 end;
@@ -385,16 +386,16 @@ function FC3Coop_StepYaw(p, ent, yaw)
         local diff = yaw - p.yaw;
         while (diff > 3.1415926) do diff = diff - 6.2831853; end;
         while (diff < -3.1415926) do diff = diff + 6.2831853; end;
-        p.yaw = p.yaw + diff * 0.25;
+        p.yaw = p.yaw + diff * 0.45;
     end;
-    pcall(function() CAPI_Entity.SetEntityAngle(ent, 2, p.yaw); end);
+    pcall(CAPI_Entity.SetEntityAngle, ent, 2, p.yaw);
 end;
 
 function FC3Coop_SyncStance(p, ent, stance)
     if (stance == nil or stance == p.stance) then return; end;
     p.stance = stance;
     if (CAPI_Pawn ~= nil and CAPI_Pawn.SetPawnStance ~= nil) then
-        pcall(function() CAPI_Pawn.SetPawnStance(ent, stance); end);
+        pcall(CAPI_Pawn.SetPawnStance, ent, stance);
     end;
 end;
 
@@ -409,8 +410,8 @@ function FC3Coop_SyncPeer(slot, p, pos, yaw, stance)
         FC3Coop_SyncStance(p, ent, stance);
     elseif (ent ~= nil) then
         p.unloaded = p.unloaded + 1;
-        if (p.unloaded >= 300) then
-            if (valid) then pcall(function() CAPI_Entity.RemoveEntity(ent); end); end;
+        if (p.unloaded >= 100) then
+            if (valid) then pcall(CAPI_Entity.RemoveEntity, ent); end;
             p.entity, p.unloaded, p.cx, p.yaw = nil, 0, nil, nil;
             FC3Coop_Log("Slot " .. slot .. " body unloaded for 5s; respawning");
         end;
@@ -441,22 +442,22 @@ function FC3Coop_UpdateSlot(slot)
 end;
 
 function FC3Coop_PublishLocal(player)
-    if (FC3CoopRT.ticks % 3 ~= 0 or CAPI_Pawn == nil) then return; end;
+    if (FC3CoopRT.ticks % 4 ~= 0 or CAPI_Pawn == nil) then return; end;
     local st = 0;
     local fl = 0;
     if (CAPI_Pawn.GetPawnStance ~= nil) then
-        local ok, v = pcall(function() return CAPI_Pawn.GetPawnStance(player); end);
+        local ok, v = pcall(CAPI_Pawn.GetPawnStance, player);
         if (ok and type(v) == "number") then st = v; end;
     end;
     if (CAPI_Pawn.IsPawnDead ~= nil) then
-        local ok, d = pcall(function() return CAPI_Pawn.IsPawnDead(player); end);
+        local ok, d = pcall(CAPI_Pawn.IsPawnDead, player);
         if (ok and d == true) then fl = fl + 64; end;
     end;
     DoConsoleCommand("__coop:local_state:" .. tostring(st) .. ":" .. tostring(fl));
 end;
 
 function FC3Coop_SyncTime()
-    if (FC3CoopRT.ticks % 300 ~= 10 or GetTimeOfDay == nil or SetTimeOfDay == nil) then return; end;
+    if (FC3CoopRT.ticks % 100 ~= 20 or GetTimeOfDay == nil or SetTimeOfDay == nil) then return; end;
     local ok, t = pcall(GetTimeOfDay);
     if (not ok or type(t) ~= "table") then return; end;
     local ch, cm, cs = math.floor(t[1] or 0), math.floor(t[2] or 0), math.floor(t[3] or 0);
@@ -464,7 +465,7 @@ function FC3Coop_SyncTime()
     if (want and h ~= nil and m ~= nil) then
         local diff = math.abs((h * 60 + m) - (ch * 60 + cm));
         if (diff > 2 and diff < 1438) then
-            pcall(function() SetTimeOfDay(h, m, s or 0); end);
+            pcall(SetTimeOfDay, h, m, s or 0);
         end;
     end;
 end;
@@ -491,6 +492,8 @@ function FC3Coop_Tick()
     FC3Coop_PublishLocal(player);
     FC3Coop_SyncTime();
     FC3Coop_DoCombat(player);
+    -- Wait 3 seconds (60 ticks at 20 Hz) after world load before spawning remote bodies
+    if (s.ticks < 60) then return; end;
     local _, _, _, radius = DoConsoleCommand("__coop:info");
     radius = radius or 110;
     s.maxDistSq = radius * radius;
@@ -795,8 +798,8 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
         net_->publish_local_transform(tf);
     }
 
-    // Drive 4-player remote body smooth interpolation + F9 teleport + cutscene skip at 60 Hz (16 ms)
-    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 16) {
+    // Drive 4-player remote body smooth interpolation + F9 teleport + cutscene skip at 20 Hz (50 ms)
+    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 50) {
         last_lua_tick_ms_ = now_ms;
         void* L = read_lua_state_seh(pp_lua_mgr_);
         if (L) {
