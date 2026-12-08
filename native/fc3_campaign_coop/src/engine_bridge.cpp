@@ -356,17 +356,19 @@ function FC3Coop_AcquirePeer(slot, p, ent)
     end;
 end;
 
-function FC3Coop_StepPos(p, pos)
+function FC3Coop_StepPos(p, ent, pos)
     if (p.cx == nil) then
         p.cx, p.cy, p.cz = pos[1], pos[2], pos[3];
         return pos;
     end;
+    local gz = CAPI_Entity.GetEntityPosition(ent, 2);
+    local tz = (gz ~= nil and math.abs(pos[3] - gz) < 1.5) and gz or pos[3];
     local dx = pos[1] - p.cx;
     local dy = pos[2] - p.cy;
-    local dz = pos[3] - p.cz;
+    local dz = tz - p.cz;
     local d2 = dx * dx + dy * dy + dz * dz;
     if (d2 > 25.0) then
-        p.cx, p.cy, p.cz = pos[1], pos[2], pos[3];
+        p.cx, p.cy, p.cz = pos[1], pos[2], tz;
     elseif (d2 > 0.0004) then
         p.cx = p.cx + dx * 0.16;
         p.cy = p.cy + dy * 0.16;
@@ -389,7 +391,7 @@ function FC3Coop_SyncPeer(slot, p, pos, rot, stance)
     if (valid and CAPI_Entity.IsEntityLoaded(ent)) then
         p.unloaded = 0;
         FC3Coop_AcquirePeer(slot, p, ent);
-        CAPI_Entity.SetEntityPositionVec3(ent, FC3Coop_StepPos(p, pos));
+        CAPI_Entity.SetEntityPositionVec3(ent, FC3Coop_StepPos(p, ent, pos));
         FC3Coop_SyncStance(p, ent, stance);
     elseif (ent ~= nil) then
         p.unloaded = p.unloaded + 1;
