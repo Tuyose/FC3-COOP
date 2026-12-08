@@ -1,12 +1,16 @@
-"""Friend-side setup / restore / play. Runs from the unpacked friend package (see make_friend_package.py).
+"""Player setup / restore / play for the unpacked friend/co-op package (see make_friend_package.py).
 
-Not the launcher's install_mod(): that one also writes bgFC3 settings. Same backup folder and manifest.
+Installs the patched campaign archive (with Skip Cutscenes + NPC fixes), deploys the 32-bit native
+dinput8.dll + fc3_coop.ini, snapshots save files, enables the 4 GB LARGE_ADDRESS_AWARE flag on both
+game executables, and launches Far Cry 3 directly with no external Python bridge window.
 """
+import datetime as dt
 import hashlib
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import zipfile
@@ -17,10 +21,15 @@ import puppet_proof
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "config.json"
 BACKUP = "_fc3_coop_backup"
+SAVE_BACKUPS = "_fc3_save_backups"
 # dat before fat: puppet_proof takes the backup as source once its patch.fat exists
 FILES = ("data_win32/patch.dat", "data_win32/patch.fat")
+EXES = ("bin/farcry3.exe", "bin/farcry3_d3d11.exe")
+NATIVE_DLL_REL = "bin/dinput8.dll"
+COOP_INI_REL = "bin/fc3_coop.ini"
 KNOWN_FAT = "39dc4178723bfd4e2f9f512d42401790b80a3f4ea305d4ab38889f546780b39f"
 DOTNET_MISSING = (0x80008083, 0x80008096)  # apphost exit codes: no runtime / wrong runtime version
+DEFAULT_PORT = 47353
 
 
 def sha256(path: Path) -> str:
@@ -43,7 +52,10 @@ def save_config(**values) -> None:
 
 
 def ask(question: str, default: str = "") -> str:
-    answer = input(f"{question}{f' [{default}]' if default else ''}: ").strip().strip('"').strip()
+    try:
+        answer = input(f"{question}{f' [{default}]' if default else ''}: ").strip().strip('"').strip()
+    except EOFError:
+        return default
     return answer or default
 
 
@@ -56,6 +68,57 @@ def check_game_closed() -> None:
 def check_game_dir(game: Path) -> None:
     if not all((game / rel).is_file() for rel in FILES) or not (game / "bin").is_dir():
         sys.exit(f"Not a Far Cry 3 folder (needs data_win32\\patch.fat, patch.dat and bin): {game}")
+
+
+def backup_saves(game: Path) -> Path | None:
+    saves = sorted(p for p in (game / "bin").rglob("*.save") if p.is_file())
+    if not saves:
+        return None
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    dest_root = game / SAVE_BACKUPS / stamp
+    for sf in saves:
+        dst = dest_root / sf.relative_to(game / "bin")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sf, dst)
+    return dest_root
+
+
+def enable_pe_laa_bytes(raw: bytes) -> tuple[bytes, bool]:
+    if len(raw) < 0x100 or raw[:2] != b"MZ":
+        return raw, False
+    pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+    if pe_off < 0 or pe_off + 24 > len(raw) or raw[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return raw, False
+    chars = struct.unpack_from("<H", raw, pe_off + 22)[0]
+    if chars & 0x0020:
+        return raw, False
+    buf = bytearray(raw)
+    struct.pack_into("<H", buf, pe_off + 22, chars | 0x0020)
+    return bytes(buf), True
+
+
+def write_coop_ini(game: Path, *, is_host: bool, host_ip: str, player_name: str, port: int = DEFAULT_PORT) -> None:
+    ini = game / COOP_INI_REL
+    content = (
+        "[General]\n"
+        f"PlayerName={player_name}\n"
+        "DebugLog=1\n\n"
+        "[CampaignCoop]\n"
+        "Enabled=1\n"
+        "TetherRadiusMeters=110\n\n"
+        "[Network]\n"
+        f"IsHost={1 if is_host else 0}\n"
+        f"HostIP={host_ip or '127.0.0.1'}\n"
+        f"SyncPort={port}\n"
+        "MaxPlayers=4\n"
+        "LoopbackMode=0\n"
+    )
+    tmp = ini.with_name(ini.name + ".new")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, ini)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load_manifest(game: Path) -> dict:
@@ -91,8 +154,20 @@ def replace_file(src: Path, dst: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def write_bytes_atomic(data: bytes, dst: Path) -> None:
+    tmp = dst.with_name(dst.name + ".new")
+    try:
+        tmp.write_bytes(data)
+        if hashlib.sha256(data).hexdigest() != sha256(tmp):
+            raise OSError(f"write of {dst} failed hash check")
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def save_manifest(game: Path, manifest: dict) -> None:
     path = game / BACKUP / "backup_manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".new")
     try:
         tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -102,14 +177,20 @@ def save_manifest(game: Path, manifest: dict) -> None:
 
 
 def check_live(game: Path, manifest: dict) -> None:
-    """Only overwrite a backed up patch file if it is that original or something this tool built."""
-    for rel in FILES:
-        if rel in manifest["backed_up"] and (game / rel).is_file():
-            known = [manifest["backed_up"][rel]["sha256"], *manifest.get("installed", {}).get(rel, [])]
+    """Only overwrite a backed up file if it is that original or something this tool installed."""
+    for rel, meta in manifest["backed_up"].items():
+        if (game / rel).is_file():
+            known = [meta["sha256"], *manifest.get("installed", {}).get(rel, [])]
             if sha256(game / rel) not in known:
                 sys.exit(f"{game / rel} was changed by something else (game update or another mod).\n"
                          f"Nothing was changed. Verify the game files in your store client, then move the "
                          f"{BACKUP} folder away and run Setup.bat again.")
+
+
+def record_installed_hash(manifest: dict, rel: str, digest: str) -> None:
+    hashes = manifest.setdefault("installed", {}).setdefault(rel, [])
+    if digest not in hashes:
+        hashes.append(digest)
 
 
 def skip_base(original_fat: Path, skip_zip: Path, work: Path, tools: Path) -> Path:
@@ -118,7 +199,7 @@ def skip_base(original_fat: Path, skip_zip: Path, work: Path, tools: Path) -> Pa
     download, mod, orig, base = work / "zip", work / "mod", work / "orig", work / "base"
     download.mkdir(parents=True)
     try:
-        with zipfile.ZipFile(skip_zip) as archive:  # only these two names, written to fixed paths
+        with zipfile.ZipFile(skip_zip) as archive:
             for name in ("patch.dat", "patch.fat"):
                 with archive.open(f"Far Cry 3/data_win32/{name}") as src, (download / name).open("wb") as dst:
                     shutil.copyfileobj(src, dst)
@@ -134,7 +215,7 @@ def skip_base(original_fat: Path, skip_zip: Path, work: Path, tools: Path) -> Pa
     (mod / "worlds/fc3_main/generated/spawnpointslibrary.fcb").unlink(missing_ok=True)
     (base / "data_win32").mkdir(parents=True)
     puppet_proof.run(tools / "Gibbed.Dunia2.Pack.exe", base / "data_win32/patch.fat", mod)
-    for folder in (download, mod, orig):  # free the space before the next unpack
+    for folder in (download, mod, orig):
         shutil.rmtree(folder)
     return base
 
@@ -150,8 +231,10 @@ def build(game: Path, original_fat: Path, work: Path, built: Path, tools: Path =
 def setup(game: Path) -> None:
     check_game_dir(game)
     check_game_closed()
-    # A leftover target would make the mod spawn during loading.
-    (game / "bin/fc3_puppet_pos.txt").unlink(missing_ok=True)
+    # Clean leftover legacy text files
+    for stale in ("bin/fc3_puppet_pos.txt", "bin/fc3_puppet_pos.tmp", "bin/fc3_player_pos.txt"):
+        (game / stale).unlink(missing_ok=True)
+
     manifest = load_manifest(game)
     before = json.dumps(manifest, sort_keys=True)
     check_backups(game, manifest)
@@ -160,14 +243,18 @@ def setup(game: Path) -> None:
     if any(have) and not all(have):
         sys.exit(f"The backup in {game / BACKUP} is incomplete. Nothing was changed.")
 
+    save_bkp = backup_saves(game)
+    if save_bkp:
+        print(f"Backed up save files to {save_bkp}")
+
     original = (game / BACKUP / "files" if all(have) else game) / "data_win32/patch.fat"
     if sha256(original) != KNOWN_FAT:
         print("WARNING: your patch.fat differs from the tested version. Continuing; use Restore.bat if the game breaks.")
 
+    native_dll_src = HERE / "dinput8.dll"
     work, built = HERE / "work", HERE / "built"
     work.mkdir(exist_ok=True)
     try:
-        # Build first: it refuses an already patched source, before anything is recorded as "original".
         try:
             build(game, original, work, built)
         except subprocess.CalledProcessError as error:
@@ -178,28 +265,79 @@ def setup(game: Path) -> None:
         except AssertionError as error:
             sys.exit(f"Cannot patch this game: {error}\nVerify the game files in your store client. Nothing was changed.")
 
+        # 1. Back up original archives
         for rel in FILES:
             if rel not in manifest["backed_up"]:
                 copy = game / BACKUP / "files" / rel
                 copy.parent.mkdir(parents=True, exist_ok=True)
                 replace_file(game / rel, copy)
                 manifest["backed_up"][rel] = {"sha256": sha256(copy), "size": copy.stat().st_size}
-        # Recorded before installing, so a half finished install is still recognised.
-        for rel in FILES:
-            hashes = manifest.setdefault("installed", {}).setdefault(rel, [])
-            digest = sha256(built / rel)
-            if digest not in hashes:
-                hashes.append(digest)
+            record_installed_hash(manifest, rel, sha256(built / rel))
+
+        # 2. Prepare 4 GB (LARGE_ADDRESS_AWARE) backups & hashes for game executables
+        pending_exe_writes: list[tuple[Path, bytes]] = []
+        for exe_rel in EXES:
+            exe_path = game / exe_rel
+            if not exe_path.is_file():
+                continue
+            raw = exe_path.read_bytes()
+            patched, changed = enable_pe_laa_bytes(raw)
+            before4gb = Path(str(exe_path) + ".before4gb")
+            if exe_rel not in manifest["backed_up"]:
+                if changed:
+                    copy = game / BACKUP / "files" / exe_rel
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    replace_file(exe_path, copy)
+                    manifest["backed_up"][exe_rel] = {"sha256": sha256(copy), "size": copy.stat().st_size}
+                elif before4gb.is_file():
+                    copy = game / BACKUP / "files" / exe_rel
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    replace_file(before4gb, copy)
+                    manifest["backed_up"][exe_rel] = {"sha256": sha256(copy), "size": copy.stat().st_size}
+                    record_installed_hash(manifest, exe_rel, sha256(exe_path))
+            if changed:
+                record_installed_hash(manifest, exe_rel, hashlib.sha256(patched).hexdigest())
+                pending_exe_writes.append((exe_path, patched))
+
+        # 3. Prepare native dinput8.dll & fc3_coop.ini tracking in manifest before writing
+        if native_dll_src.is_file():
+            dll_dst = game / NATIVE_DLL_REL
+            if NATIVE_DLL_REL not in manifest["backed_up"] and NATIVE_DLL_REL not in manifest["added"]:
+                if dll_dst.is_file() and sha256(dll_dst) != sha256(native_dll_src):
+                    copy = game / BACKUP / "files" / NATIVE_DLL_REL
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    replace_file(dll_dst, copy)
+                    manifest["backed_up"][NATIVE_DLL_REL] = {"sha256": sha256(copy), "size": copy.stat().st_size}
+                else:
+                    manifest["added"].append(NATIVE_DLL_REL)
+            if NATIVE_DLL_REL in manifest["backed_up"]:
+                record_installed_hash(manifest, NATIVE_DLL_REL, sha256(native_dll_src))
+
+            if COOP_INI_REL not in manifest["added"] and COOP_INI_REL not in manifest["backed_up"]:
+                manifest["added"].append(COOP_INI_REL)
+
         if json.dumps(manifest, sort_keys=True) != before:
             save_manifest(game, manifest)
         save_config(game_dir=str(game))
 
+        # 4. Commit all file writes atomically
         for rel in FILES:
             replace_file(built / rel, game / rel)
+        for exe_path, patched_bytes in pending_exe_writes:
+            write_bytes_atomic(patched_bytes, exe_path)
+        if native_dll_src.is_file():
+            replace_file(native_dll_src, game / NATIVE_DLL_REL)
+            cfg = load_config()
+            write_coop_ini(
+                game,
+                is_host=(cfg.get("role", "join") == "host"),
+                host_ip=cfg.get("host_ip", cfg.get("friend_ip", "127.0.0.1")),
+                player_name=cfg.get("player_name", os.environ.get("USERNAME", "Player")),
+            )
     finally:
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(built, ignore_errors=True)
-    print("Installed. Start the game, load your campaign, then run Play.bat.")
+    print("Installed (mod archive + 4 GB patch + native co-op DLL). Run Play.bat to configure IP and launch Far Cry 3.")
 
 
 def restore(game: Path) -> None:
@@ -215,7 +353,7 @@ def restore(game: Path) -> None:
     if not manifest["backed_up"] and not manifest["added"]:
         print("No backup found, nothing to restore.")
         return
-    check_backups(game, manifest)  # everything is checked before any game file is touched
+    check_backups(game, manifest)
     check_live(game, manifest)
     for rel, meta in manifest["backed_up"].items():
         replace_file(game / BACKUP / "files" / rel, game / rel)
@@ -223,20 +361,49 @@ def restore(game: Path) -> None:
             sys.exit(f"Restore failed for {rel}; the backup is kept.")
     for rel in manifest["added"]:
         (game / rel).unlink(missing_ok=True)
+    for runtime_artifact in ("bin/fc3_coop.log", "bin/fc3_puppet.log", "bin/fc3_player_pos.txt", "bin/fc3_puppet_pos.txt"):
+        (game / runtime_artifact).unlink(missing_ok=True)
     shutil.rmtree(game / BACKUP)
     print("Original files restored and verified.")
 
 
 def play(game: Path) -> None:
-    ip = ask("Friend's IP address", load_config().get("friend_ip", ""))
-    try:
-        if not ip:
-            raise OSError
-        socket.gethostbyname(ip)
-    except (OSError, UnicodeError):
-        sys.exit(f"Not a usable address: {ip!r}")
-    save_config(friend_ip=ip)
-    sys.exit(subprocess.call([sys.executable, str(HERE / "bridge.py"), "peer", ip, "--game-bin", str(game / "bin")]))
+    check_game_dir(game)
+    cfg = load_config()
+    default_name = cfg.get("player_name", os.environ.get("USERNAME", "Player"))
+    name = ask("Your player name", default_name)
+
+    default_role = cfg.get("role", "join")
+    role_raw = ask("Role - type 'host' or 'join'", default_role).lower()
+    if role_raw not in ("host", "join"):
+        sys.exit("Role must be 'host' or 'join'.")
+    is_host = (role_raw == "host")
+
+    host_ip = cfg.get("host_ip", cfg.get("friend_ip", "127.0.0.1"))
+    if not is_host:
+        host_ip = ask("Host's IP address (Radmin VPN / LAN)", host_ip if host_ip != "127.0.0.1" else "")
+        try:
+            if not host_ip:
+                raise OSError
+            host_ip = socket.gethostbyname(host_ip)
+        except (OSError, UnicodeError):
+            sys.exit(f"Not a usable IPv4 address: {host_ip!r}")
+    else:
+        host_ip = "127.0.0.1"
+
+    save_config(player_name=name, role=role_raw, host_ip=host_ip)
+    write_coop_ini(game, is_host=is_host, host_ip=host_ip, player_name=name)
+    print(f"Configured bin\\fc3_coop.ini ({'HOST' if is_host else 'GUEST -> ' + host_ip}, UDP {DEFAULT_PORT}).")
+
+    exe = game / "bin/farcry3.exe"
+    if not exe.is_file():
+        exe = game / "bin/farcry3_d3d11.exe"
+    if not exe.is_file():
+        sys.exit(f"Game executable not found in {game / 'bin'}")
+
+    print(f"Launching {exe.name} - no external helper window needs to stay open!")
+    print("In-game hotkeys: F9 (Guest: teleport to Host), F10 (write status to bin\\fc3_coop.log).")
+    subprocess.Popen([str(exe)], cwd=str(exe.parent))
 
 
 def main() -> None:

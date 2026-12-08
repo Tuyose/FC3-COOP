@@ -24,6 +24,7 @@ public:
 
     void on_packet(const PacketHeader& hdr, const uint8_t* payload, size_t len);
     bool is_in_cutscene() const { return in_cutscene_.load(); }
+    bool consume_tether_request(TetherPayload& out);
 
     void save_personal_profile() const;
     void load_personal_profile();
@@ -40,6 +41,7 @@ private:
     mutable std::mutex mtx_;
     TetherPayload last_host_pos_{};
     bool has_host_pos_ = false;
+    bool tether_requested_ = false;
     PlayerProfile profile_{};
     std::unordered_set<uint32_t> completed_items_;
 };

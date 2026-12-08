@@ -14,12 +14,14 @@ Features:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -35,7 +37,52 @@ for _p in (_THIS_DIR, _ROOT_DIR / "scripts"):
 import audit_game  # noqa: E402
 
 BACKUP_DIR_NAME = "_fc3_coop_backup"
+SAVE_BACKUP_DIR_NAME = "_fc3_save_backups"
 MANIFEST_NAME = "backup_manifest.json"
+GAME_EXES = ("bin/farcry3.exe", "bin/farcry3_d3d11.exe")
+
+
+def is_game_running() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        tasks = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], errors="ignore", timeout=5).lower()
+        return '"farcry3.exe"' in tasks or '"farcry3_d3d11.exe"' in tasks
+    except Exception:
+        return False
+
+
+def backup_saves(game_dir: Path) -> Path | None:
+    """Snapshot all *.save files under game_dir/bin into game_dir/_fc3_save_backups/<timestamp>/."""
+    bin_dir = game_dir / "bin"
+    if not bin_dir.is_dir():
+        return None
+    saves = sorted(p for p in bin_dir.rglob("*.save") if p.is_file())
+    if not saves:
+        return None
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    dest_root = game_dir / SAVE_BACKUP_DIR_NAME / stamp
+    for sf in saves:
+        rel = sf.relative_to(bin_dir)
+        dst = dest_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sf, dst)
+    return dest_root
+
+
+def enable_pe_laa_bytes(raw: bytes) -> tuple[bytes, bool]:
+    """Return (patched_bytes, changed) with IMAGE_FILE_LARGE_ADDRESS_AWARE (0x0020) set on valid PE32."""
+    if len(raw) < 0x100 or raw[:2] != b"MZ":
+        return raw, False
+    pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+    if pe_off < 0 or pe_off + 24 > len(raw) or raw[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return raw, False
+    chars = struct.unpack_from("<H", raw, pe_off + 22)[0]
+    if chars & 0x0020:
+        return raw, False
+    buf = bytearray(raw)
+    struct.pack_into("<H", buf, pe_off + 22, chars | 0x0020)
+    return bytes(buf), True
 
 
 def sha256_file(path: Path) -> str:
@@ -122,15 +169,20 @@ def classify_ip(adapter_name: str, ip: str) -> str:
     return "LAN"
 
 
-def install_mod(game_dir: Path, mod_payload_dir: Path) -> dict[str, Any]:
+def install_mod(game_dir: Path, mod_payload_dir: Path, *, apply_4gb: bool = True) -> dict[str, Any]:
     """
     Safely apply all files from mod_payload_dir into game_dir.
-    Backs up every overwritten vanilla file and records every newly added file.
+    Refuses if Far Cry 3 is running, snapshots saves, backs up every overwritten vanilla file,
+    records every newly added file, and enables 4 GB LARGE_ADDRESS_AWARE on game executables.
     """
     if not game_dir.is_dir():
         raise FileNotFoundError(f"Game directory not found: {game_dir}")
     if not mod_payload_dir.is_dir():
         raise FileNotFoundError(f"Mod payload directory not found: {mod_payload_dir}")
+    if is_game_running():
+        raise PermissionError("Far Cry 3 is currently running. Close the game completely before installing.")
+
+    save_bkp = backup_saves(game_dir)
 
     backup_root = game_dir / BACKUP_DIR_NAME
     manifest_path = backup_root / MANIFEST_NAME
@@ -139,6 +191,10 @@ def install_mod(game_dir: Path, mod_payload_dir: Path) -> dict[str, Any]:
     else:
         backup_root.mkdir(parents=True, exist_ok=True)
         manifest = {"backed_up": {}, "added": []}
+
+    # Clean up legacy Phase-0 text bridge files so stale coordinates cannot linger
+    for stale in ("bin/fc3_puppet_pos.txt", "bin/fc3_puppet_pos.tmp", "bin/fc3_player_pos.txt"):
+        (game_dir / stale).unlink(missing_ok=True)
 
     installed_files: list[str] = []
     for src in sorted(mod_payload_dir.rglob("*")):
@@ -161,7 +217,7 @@ def install_mod(game_dir: Path, mod_payload_dir: Path) -> dict[str, Any]:
             else:
                 manifest["added"].append(rel)
 
-        # Skip re-copying huge unchanged archives (e.g. 3 GB fc3_main_vistas.dat) on incremental updates
+        # Skip re-copying huge unchanged archives on incremental updates
         if dst.is_file() and src.stat().st_size > 50_000_000 and dst.stat().st_size == src.stat().st_size and abs(dst.stat().st_mtime - src.stat().st_mtime) < 2:
             installed_files.append(rel)
             continue
@@ -175,16 +231,42 @@ def install_mod(game_dir: Path, mod_payload_dir: Path) -> dict[str, Any]:
             ) from exc
         installed_files.append(rel)
 
+    laa_patched: list[str] = []
+    if apply_4gb:
+        for exe_rel in GAME_EXES:
+            exe_path = game_dir / exe_rel
+            if not exe_path.is_file():
+                continue
+            raw = exe_path.read_bytes()
+            patched, changed = enable_pe_laa_bytes(raw)
+            if changed:
+                if exe_rel not in manifest["backed_up"] and exe_rel not in manifest["added"]:
+                    before4gb = Path(str(exe_path) + ".before4gb")
+                    orig_src = before4gb if before4gb.is_file() else exe_path
+                    bkp = backup_root / "files" / exe_rel
+                    bkp.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(orig_src, bkp)
+                    manifest["backed_up"][exe_rel] = {
+                        "sha256": sha256_file(bkp),
+                        "size": bkp.stat().st_size,
+                    }
+                exe_path.write_bytes(patched)
+                laa_patched.append(exe_rel)
+
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {
         "installed_count": len(installed_files),
         "installed_files": installed_files,
+        "laa_patched": laa_patched,
+        "save_backup_dir": str(save_bkp) if save_bkp else None,
         "backup_dir": str(backup_root),
     }
 
 
 def restore_vanilla(game_dir: Path) -> dict[str, Any]:
     """Restore all backed-up vanilla files (verifying SHA-256) and remove mod-added files."""
+    if is_game_running():
+        raise PermissionError("Far Cry 3 is currently running. Close the game completely before restoring.")
     backup_root = game_dir / BACKUP_DIR_NAME
     manifest_path = backup_root / MANIFEST_NAME
     if not manifest_path.is_file():
@@ -389,6 +471,11 @@ def main() -> int:
     parser.add_argument("--restore", action="store_true", help="Restore vanilla files from backup")
     parser.add_argument("--launch", action="store_true", help="Launch Far Cry 3")
     parser.add_argument("--dx9", action="store_true", help="Use DX9 instead of DX11")
+    parser.add_argument("--dx11", action="store_true", help="Use DX11 instead of DX9")
+    parser.add_argument("--role", choices=("host", "client"), default=None, help="Write fc3_coop.ini role")
+    parser.add_argument("--host-ip", type=str, default="127.0.0.1", help="Host IPv4 for client mode")
+    parser.add_argument("--name", type=str, default=os.environ.get("USERNAME", "Player"), help="Player display name")
+    parser.add_argument("--loopback", action="store_true", help="Enable single-PC SimGrant loopback peer")
     parser.add_argument("--show-ips", action="store_true", help="Print detected P2P/LAN IP addresses")
     args = parser.parse_args()
 
@@ -403,19 +490,29 @@ def main() -> int:
             print(f"[{item['type']}] {item['ip']} ({item['adapter']})")
         return 0
 
-    if args.cli or args.install or args.restore or args.launch:
+    if args.cli or args.install or args.restore or args.launch or args.role:
         if game_dir is None:
             print("[ERROR] Far Cry 3 install directory not found. Pass --game-dir <path>.")
             return 1
         if args.install:
             res = install_mod(game_dir, args.mod_dir or find_mod_payload_dir())
-            print(f"[OK] Installed {res['installed_count']} file(s). Backup at {res['backup_dir']}")
+            print(f"[OK] Installed {res['installed_count']} file(s), 4GB patched={res['laa_patched']}. Backup at {res['backup_dir']}")
+        if args.role:
+            ini = write_coop_ini(
+                game_dir,
+                is_host=(args.role == "host"),
+                host_ip=args.host_ip,
+                player_name=args.name,
+                loopback=args.loopback,
+            )
+            print(f"[OK] Wrote {ini} (role={args.role}, host_ip={args.host_ip}, loopback={args.loopback})")
         if args.restore:
             res = restore_vanilla(game_dir)
             print(f"[OK] Restore result: {res}")
         if args.launch:
-            launch_game(game_dir, dx11=not args.dx9)
-            print("[OK] Launched Far Cry 3.")
+            use_dx11 = bool(args.dx11) and not bool(args.dx9)
+            launch_game(game_dir, dx11=use_dx11)
+            print(f"[OK] Launched Far Cry 3 ({'DX11' if use_dx11 else 'DX9'}).")
         return 0
 
     return run_gui(game_dir)

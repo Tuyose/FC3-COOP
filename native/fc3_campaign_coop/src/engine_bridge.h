@@ -1,6 +1,7 @@
 #pragma once
 #include "config.h"
 #include "coop_net.h"
+#include "director.h"
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
@@ -12,7 +13,7 @@ public:
     EngineBridge() = default;
     ~EngineBridge();
 
-    bool install(HMODULE engine_mod, const char* engine_name, const Config& cfg, CoopNet* net);
+    bool install(HMODULE engine_mod, const char* engine_name, const Config& cfg, CoopNet* net, Director* director = nullptr);
     void shutdown();
 
     uint32_t tick_count() const { return tick_count_.load(); }
@@ -27,6 +28,7 @@ public:
 private:
     Config cfg_{};
     CoopNet* net_ = nullptr;
+    Director* director_ = nullptr;
     bool installed_ = false;
     bool is_dx11_ = false;
 
@@ -34,6 +36,8 @@ private:
     uintptr_t fn_get_entity_pos_ = 0;
     uintptr_t fn_get_entity_angles_ = 0;
     uintptr_t fn_lua_pushstring_esi_ = 0;
+    void* const* pp_player_mgr_ = nullptr;
+    void* const* pp_entity_mgr_ = nullptr;
 
     std::atomic<uint32_t> tick_count_{0};
     std::atomic<uint64_t> last_player_id_{INVALID_ENTITY_ID};

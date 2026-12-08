@@ -51,19 +51,15 @@ Forcing the story into the `FCXCoop` game mode (with bgFC3 and OpenWorldCoop) al
 ### Skip Cutscenes Mod Compatibility
 The user wants Skip Cutscenes kept. Out of the box it starts New Game at Chapter 2 with no NPCs. Our build uses Skip Cutscenes **except** it restores the original `fc3_master.fc3_master.lua` before patching and removes `worlds/fc3_main/generated/spawnpointslibrary.fcb`, which restores NPCs. `FC3_Friend.zip` applies these two fixes automatically. Because it bundles third-party/game files, keep it private.
 
-## Open Issue (Phase 0 Gate): Friend's Game Crashes
-- **Symptom:** Windows error popup `"memory could not be read/written"`, null-pointer faults at varying addresses across launches (`System` event log ID 26 / `Application` ID 1000).
+## Guest Crash History (RESOLVED by 4 GB Patch)
+- **Symptom (resolved 2026-12-08):** Windows error popup `"memory could not be read/written"`, null-pointer faults at varying addresses across launches (`System` event log ID 26 / `Application` ID 1000).
 - **Verified `FC3.dll` (1.06, preferred base `0x10000000`) disassembly of crash RVAs:**
   - `RVA 0x14F5767` (`mov eax, [edi]` -> `call [eax+4Ch]`): immediately follows `call 0x119582D0`, an engine D3D9 resource/texture factory that frees its wrapper and returns `NULL` when `Init`/`IsValid` fails to allocate backing memory.
   - `RVA 0x15BBCAF` (`mov edx, [ecx]` -> `call [edx+4Ch]`): dereferences a `NULL` resource/surface pointer at `[eax+4]` before calling `vtable+0x4C` (`LockRect`).
   - `RVA 0x176BD84` (`mov [eax], dl` inside `lzo1x_decompress`): decompresses an archive chunk into a `NULL` destination buffer (`[ebp+8]`).
-  - Unmapped addresses (`0x72181ED7`, `0x72181F34`) fall outside `FC3.dll` (likely 32-bit AMD D3D9 driver DLLs).
   - *Note:* These RVAs are allocation/decompression failure crash sites, **not** entity or combat functions.
-- **Root-cause evidence:** All three `FC3.dll` sites are unchecked `NULL` allocations during D3D9 managed texture creation and LZO chunk decompression inside a non-LAA 32-bit process capped at 2.0 GB virtual address space (with heavy 32-bit AMD GPU driver DLL overhead). Spawning is ruled out (crashed runs never spawned a puppet).
-- **Status & Strict Test Order:**
-  1. **Get the 4 GB (`LARGE_ADDRESS_AWARE`) patch result first**, tested **unmodded** (New Game, play, quit, Continue). Confirm with the user whether the 12/7 11:53–11:54 PM crashes after `Restore.bat` were unmodded.
-  2. If stable unmodded, install the mod and verify 15 minutes of play + quit + Continue. If only the mod crashes, isolate with two controls: (a) repack only with untouched Lua; (b) Lua loaded without starting the timer.
-  3. If unmodded still crashes after the 4 GB patch, inspect the report from `fc3_report.ps1` / native `fc3_coop_crash.log` (loaded driver modules, free VA, pagefile, graphics settings).
+- **Resolution (confirmed by user 2026-12-08):** Enabling `IMAGE_FILE_LARGE_ADDRESS_AWARE` (4 GB flag) on `farcry3.exe` and `farcry3_d3d11.exe` **fixed the crash**.
+- **Permanent integration:** Both `launcher/fc3_coop_launcher.py` (`install_mod`) and `tools/fc3_setup.py` (`Setup.bat` inside `dist/FC3_Friend.zip`) now automatically snapshot `*.save` files into `<game>\_fc3_save_backups\<timestamp>\`, apply the 4 GB LAA flag to both `.exe`s (recognizing any pre-existing `.before4gb` backup), and deploy `bin\dinput8.dll` + `bin\fc3_coop.ini` + the patched `data_win32\patch.fat`/`.dat`. `Restore.bat` / `--restore` restores every backed-up file and removes all added files cleanly.
 
 ## Roadmap & Phase Gates
 

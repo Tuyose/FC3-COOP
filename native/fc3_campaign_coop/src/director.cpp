@@ -103,6 +103,14 @@ void Director::on_packet(const PacketHeader& hdr, const uint8_t* payload, size_t
     }
 }
 
+bool Director::consume_tether_request(TetherPayload& out) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!tether_requested_ || !has_host_pos_) return false;
+    tether_requested_ = false;
+    out = last_host_pos_;
+    return true;
+}
+
 void Director::save_personal_profile() const {
     std::lock_guard<std::mutex> lock(mtx_);
     // Sanitize player name for per-player profile filename
@@ -191,11 +199,14 @@ void Director::hotkey_loop() {
 
         if (f9_now && !f9_prev) {
             std::lock_guard<std::mutex> lock(mtx_);
-            if (has_host_pos_) {
-                log_msg("[Director] F9 Unstuck/Tether requested -> Host pos (%.2f, %.2f, %.2f)",
+            if (!cfg_.is_host && has_host_pos_) {
+                tether_requested_ = true;
+                log_msg("[Director] F9 Teleport-to-Host queued -> (%.2f, %.2f, %.2f)",
                         last_host_pos_.x, last_host_pos_.y, last_host_pos_.z);
+            } else if (cfg_.is_host) {
+                log_msg("[Director] F9 pressed on Host (guests press F9 to teleport to Host).");
             } else {
-                log_msg("[Director] F9 Unstuck/Tether requested (no host position received yet).");
+                log_msg("[Director] F9 Teleport-to-Host requested (no host position received yet).");
             }
         }
 

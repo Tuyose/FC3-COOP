@@ -127,7 +127,7 @@ DWORD WINAPI init_worker(LPVOID) {
     if (g_net.start(g_cfg)) {
         g_director.start(g_cfg, &g_net);
     }
-    g_bridge.install(engine_mod, engine_name, g_cfg, &g_net);
+    g_bridge.install(engine_mod, engine_name, g_cfg, &g_net, &g_director);
 
     fc3coop::log_msg("[Init] Ready (engine=%s, role=%s, port=%u, max_players=%u, loopback=%d).",
                      engine_name,

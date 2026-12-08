@@ -177,16 +177,59 @@ bool is_finite_f(float v) {
     return std::isfinite(v) && v > -1.0e7f && v < 1.0e7f;
 }
 
+// Plain POD helper guarded with SEH + singleton null checks so early engine boot,
+// Bink intro playback, main menu, and world teardown can never fault.
+bool query_local_player_seh(
+    void* const* pp_player_mgr,
+    void* const* pp_entity_mgr,
+    uintptr_t fn_get_player,
+    uintptr_t fn_get_pos,
+    uintptr_t fn_get_angles,
+    uint64_t* out_id,
+    Vec3* out_pos,
+    Vec3* out_angles) {
+    *out_id = INVALID_ENTITY_ID;
+    __try {
+        if (!pp_player_mgr || !*pp_player_mgr || !pp_entity_mgr || !*pp_entity_mgr) {
+            return false;
+        }
+        auto get_player = reinterpret_cast<PFN_NativeGetLocalPlayerId>(fn_get_player);
+        if (!get_player) return false;
+
+        uint64_t pid = INVALID_ENTITY_ID;
+        get_player(&pid);
+        *out_id = pid;
+        if (pid == INVALID_ENTITY_ID || pid == 0) {
+            return false;
+        }
+
+        auto get_pos = reinterpret_cast<PFN_NativeGetEntityPos>(fn_get_pos);
+        if (get_pos) {
+            get_pos(out_pos,
+                    static_cast<uint32_t>(pid & 0xFFFFFFFFULL),
+                    static_cast<uint32_t>(pid >> 32));
+        }
+        if (fn_get_angles) {
+            call_native_get_entity_angles(fn_get_angles, &pid, out_angles);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_id = INVALID_ENTITY_ID;
+        return false;
+    }
+}
+
 } // namespace
 
 EngineBridge::~EngineBridge() {
     shutdown();
 }
 
-bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Config& cfg, CoopNet* net) {
+bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Config& cfg, CoopNet* net, Director* director) {
     if (installed_) return true;
     cfg_ = cfg;
     net_ = net;
+    director_ = director;
     is_dx11_ = (std::strcmp(engine_name, "FC3_d3d11.dll") == 0);
 
     const ModuleRange range = get_module_range(engine_mod);
@@ -211,6 +254,12 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
     fn_get_entity_pos_ = range.base + rvas.get_entity_pos;
     fn_get_entity_angles_ = range.base + rvas.get_entity_angles;
     fn_lua_pushstring_esi_ = range.base + rvas.lua_pushstring_esi;
+
+    // Extract relocated global singleton addresses directly from the verified instructions:
+    // Native_GetLocalPlayerId + 4: A1 <imm32> (mov eax, ds:[g_pPlayerServiceMgr])
+    // Native_GetEntityPos + 15:    8B 15 <imm32> (mov edx, ds:[g_pEntityManager])
+    pp_player_mgr_ = *reinterpret_cast<void* const* const*>(fn_get_local_player_id_ + 5);
+    pp_entity_mgr_ = *reinterpret_cast<void* const* const*>(fn_get_entity_pos_ + 17);
 
     g_bridge = this;
     g_target_ctimer_update = reinterpret_cast<void*>(range.base + rvas.ctimer_update);
@@ -274,27 +323,23 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
     const bool is_paused = (tbytes[0x58] != 0) || (tbytes[0x59] != 0);
 
     uint64_t player_id = INVALID_ENTITY_ID;
-    auto get_player = reinterpret_cast<PFN_NativeGetLocalPlayerId>(fn_get_local_player_id_);
-    if (get_player) {
-        get_player(&player_id);
-    }
-    last_player_id_.store(player_id);
-
     Vec3 pos{};
     Vec3 angles{};
     Vec3 vel{};
     bool player_loaded = false;
 
-    if (player_id != INVALID_ENTITY_ID && player_id != 0) {
-        auto get_pos = reinterpret_cast<PFN_NativeGetEntityPos>(fn_get_entity_pos_);
-        if (get_pos) {
-            get_pos(&pos, static_cast<uint32_t>(player_id & 0xFFFFFFFFULL),
-                    static_cast<uint32_t>(player_id >> 32));
-        }
-        if (fn_get_entity_angles_) {
-            call_native_get_entity_angles(fn_get_entity_angles_, &player_id, &angles);
-        }
+    const bool queried = query_local_player_seh(
+        pp_player_mgr_,
+        pp_entity_mgr_,
+        fn_get_local_player_id_,
+        fn_get_entity_pos_,
+        fn_get_entity_angles_,
+        &player_id,
+        &pos,
+        &angles);
+    last_player_id_.store(player_id);
 
+    if (queried) {
         if (is_finite_f(pos.x) && is_finite_f(pos.y) && is_finite_f(pos.z) &&
             (std::fabs(pos.x) > 0.001f || std::fabs(pos.y) > 0.001f || std::fabs(pos.z) > 0.001f)) {
             player_loaded = true;
@@ -377,11 +422,21 @@ int EngineBridge::on_lua_console_command(void* L) {
     const char* sub = cmd + 7;
 
     if (std::strcmp(sub, "ping") == 0) {
-        if (fn_lua_pushstring_esi_) {
-            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, "ok:v2");
-            return 1;
+        lua_push_float(L, static_cast<float>(COOP_PROTO_VER));
+        return 1;
+    }
+
+    if (std::strcmp(sub, "pop_tether") == 0) {
+        TetherPayload tp{};
+        if (director_ && director_->consume_tether_request(tp)) {
+            lua_push_bool(L, true);
+            lua_push_float(L, tp.x);
+            lua_push_float(L, tp.y);
+            lua_push_float(L, tp.z);
+            lua_push_float(L, tp.yaw);
+            return 5;
         }
-        lua_push_bool(L, true);
+        lua_push_bool(L, false);
         return 1;
     }
 

@@ -36,7 +36,7 @@ function FC3PuppetNativeBridge()
     end;
     FC3Puppet.nativeChecked = true;
     local ok, res = pcall(function() return DoConsoleCommand("__coop:ping"); end);
-    FC3Puppet.nativeActive = (ok and res == "ok:v2");
+    FC3Puppet.nativeActive = (ok and (res == 2 or res == "ok:v2"));
     return FC3Puppet.nativeActive;
 end;
 
@@ -124,11 +124,23 @@ FC3_SLOT_ARCHETYPES = {
     [3] = "FC3_NPC:Villagers/BaseVillager_FC3.Villager_Poor_Male",
 };
 
-function FC3PuppetSyncNativePeers(px, py, pz)
+function FC3PuppetSyncNativePeers(player, px, py, pz)
     local s = FC3Puppet;
     local conn, localSlot, peerCount, tetherRadius = DoConsoleCommand("__coop:info");
     tetherRadius = tetherRadius or 110;
     local maxDistSq = tetherRadius * tetherRadius;
+
+    -- F9 Teleport-to-Host handler (solves solo streaming distance gap on guests)
+    local wantTether, hx, hy, hz = DoConsoleCommand("__coop:pop_tether");
+    if (wantTether and hx and hy and hz) then
+        local dest = luavec and luavec.new(hx + 1.5, hy, hz + 0.25) or { hx + 1.5, hy, hz + 0.25 };
+        local okTel = pcall(function() CAPI_Entity.TeleportEntityPos(player, dest, true); end);
+        if (not okTel) then
+            pcall(function() CAPI_Entity.SetEntityPositionVec3(player, dest); end);
+        end;
+        px, py, pz = hx + 1.5, hy, hz + 0.25;
+        FC3PuppetLog("F9 teleported local player to host at " .. hx .. " " .. hy .. " " .. hz);
+    end;
 
     for slot = 0, 3 do
         local active, x, y, z, rx, ry, rz = DoConsoleCommand("__coop:peer:" .. slot);
@@ -231,7 +243,7 @@ function export:FC3PuppetBody()
 
     -- Phase 1 native bridge path: zero file I/O, up to 4 players, full 3D position + facing angles
     if (FC3PuppetNativeBridge()) then
-        FC3PuppetSyncNativePeers(px, py, pz);
+        FC3PuppetSyncNativePeers(player, px, py, pz);
         return;
     end;
 
