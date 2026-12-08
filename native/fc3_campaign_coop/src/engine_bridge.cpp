@@ -265,8 +265,8 @@ FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false, evHooked = f
 
 FC3CoopRT.archetypes = {
     [0] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
-    [1] = "FC3_NPC:Merc/BaseMerc_FC3.Rebel_Assaulter.Rebel_Assaulter_Allied",
-    [2] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
+    [1] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
+    [2] = "FC3_NPC:Merc/BaseMerc_FC3.Rebel_Assaulter.Rebel_Assaulter_Allied",
     [3] = "FC3_NPC:Villagers/BaseVillager_FC3.Villager_Poor_Male",
 };
 
@@ -466,14 +466,7 @@ end;
 
 const char* const kCoopBootstrapLua2 = R"LUA(
 function FC3Coop_SyncAnim(slot, p, ent)
-    if (not p.acquired or CAPI_Pawn == nil) then return; end;
-    local fl = DoConsoleCommand("__coop:peer_anim:" .. slot);
-    if (fl == nil) then return; end;
-    local firing = (math.floor(fl / 16) % 2 == 1);
-    if (firing and not p.firing and CAPI_Pawn.ShotWeapon ~= nil) then
-        pcall(CAPI_Pawn.ShotWeapon, ent);
-    end;
-    p.firing = firing;
+    -- Kept lightweight and crash-safe; stance is synced via FC3Coop_SyncStance
 end;
 
 function FC3Coop_SyncPeer(slot, p, pos, yaw, stance)
@@ -953,6 +946,11 @@ void EngineBridge::shutdown() {
 
 void EngineBridge::on_timer_tick(void* timer_obj) {
     if (!timer_obj) return;
+    const DWORD cur_tid = GetCurrentThreadId();
+    DWORD expected_tid = 0;
+    if (!game_thread_id_.compare_exchange_strong(expected_tid, cur_tid) && expected_tid != cur_tid) {
+        return; // Only run engine/Lua bridge on the primary game thread
+    }
     const uint32_t ticks = tick_count_.fetch_add(1) + 1;
 
     // Verified CTimer offsets from FC3.dll 0x10657650..0x106576F8:
@@ -1055,9 +1053,9 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
         net_->publish_local_transform(tf);
     }
 
-    // Drive smooth SnapshotBuffer remote body sync at full framerate (up to ~100 Hz, >= 10 ms)
-    // Uses zero-recompile direct closure invocation once FC3Coop_Tick is registered.
-    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 10) {
+    // Drive smooth SnapshotBuffer remote body sync at 60 Hz (>= 16 ms), strictly non-reentrant
+    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 16) {
+        if (in_lua_tick_.exchange(true)) return;
         last_lua_tick_ms_ = now_ms;
         void* L = read_lua_state_seh(pp_lua_mgr_);
         if (L) {
@@ -1096,6 +1094,7 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
                 }
             }
         }
+        in_lua_tick_.store(false);
     }
 
     // Periodic heartbeat log every 10 s (first tick logged immediately)

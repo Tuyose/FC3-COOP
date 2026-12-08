@@ -51,6 +51,8 @@ private:
 
     std::atomic<uint32_t> tick_count_{0};
     std::atomic<uint64_t> last_player_id_{INVALID_ENTITY_ID};
+    std::atomic<bool> in_lua_tick_{false};
+    std::atomic<DWORD> game_thread_id_{0};
 
     bool has_prev_pos_ = false;
     float prev_pos_[3] = {};
