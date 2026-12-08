@@ -103,6 +103,8 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         pending_missions_.clear();
         pending_world_progress_.clear();
         has_pending_world_time_ = false;
+        has_pending_vehicle_ = false;
+        has_pending_npc_snapshot_ = false;
         has_host_world_time_ = false;
         has_host_mission_state_ = false;
         host_world_progress_.clear();
@@ -408,6 +410,33 @@ bool CoopNet::sample_interpolated_player(uint8_t slot, uint64_t now_ms, Interpol
         return false;
     }
     return snapshots_[slot].sample(now_ms, out);
+}
+
+void CoopNet::publish_vehicle_state(const VehicleStatePayload& vs) {
+    send_unreliable_to_all(PacketType::VehicleState, &vs, sizeof(vs));
+}
+
+bool CoopNet::consume_vehicle_state(VehicleStatePayload& out) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!has_pending_vehicle_) return false;
+    has_pending_vehicle_ = false;
+    out = pending_vehicle_;
+    return true;
+}
+
+void CoopNet::publish_npc_snapshot(const NpcSnapshotPayload& ns) {
+    if (!cfg_.is_host) return;
+    const size_t n = (ns.count > MAX_NPC_SNAPSHOT_ENTRIES) ? MAX_NPC_SNAPSHOT_ENTRIES : ns.count;
+    const size_t wire_len = sizeof(uint8_t) + n * sizeof(NpcEntryWire);
+    send_unreliable_to_all(PacketType::NpcSnapshot, &ns, wire_len);
+}
+
+bool CoopNet::consume_npc_snapshot(NpcSnapshotPayload& out) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!has_pending_npc_snapshot_) return false;
+    has_pending_npc_snapshot_ = false;
+    out = pending_npc_snapshot_;
+    return true;
 }
 
 void CoopNet::broadcast_tether(const TetherPayload& pos) {
@@ -966,6 +995,23 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             } else {
                 log_msg("[CoopNet] Slot %d voted to skip cutscene (%u/%u voted).", sender_slot, voted, required);
             }
+        } else if (ptype == PacketType::VehicleState && hdr.payload_len >= sizeof(VehicleStatePayload)) {
+            VehicleStatePayload vs{};
+            std::memcpy(&vs, payload, sizeof(vs));
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                pending_vehicle_ = vs;
+                has_pending_vehicle_ = true;
+                for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
+                    if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
+                        replies.push_back(build_datagram_locked(
+                            peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
+                            COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
+                            PacketType::VehicleState, PKT_FLAG_NONE, 0, &vs, sizeof(vs), now));
+                    }
+                }
+            }
+            send_datagrams(replies);
         } else if (ptype == PacketType::ActionReq && hdr.payload_len >= sizeof(ActionReqPayload)) {
             ActionReqPayload req{};
             std::memcpy(&req, payload, sizeof(req));
@@ -1158,6 +1204,24 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             if (pending_combat_.size() < 64) {
                 pending_combat_.push_back(synthetic);
             }
+        } else if (ptype == PacketType::VehicleState && hdr.payload_len >= sizeof(VehicleStatePayload)) {
+            VehicleStatePayload vs{};
+            std::memcpy(&vs, payload, sizeof(vs));
+            std::lock_guard<std::mutex> lock(mtx_);
+            pending_vehicle_ = vs;
+            has_pending_vehicle_ = true;
+        } else if (ptype == PacketType::NpcSnapshot && hdr.payload_len >= sizeof(uint8_t)) {
+            NpcSnapshotPayload ns{};
+            ns.count = payload[0];
+            if (ns.count > MAX_NPC_SNAPSHOT_ENTRIES) ns.count = static_cast<uint8_t>(MAX_NPC_SNAPSHOT_ENTRIES);
+            const size_t avail = (hdr.payload_len - sizeof(uint8_t)) / sizeof(NpcEntryWire);
+            if (ns.count > avail) ns.count = static_cast<uint8_t>(avail);
+            if (ns.count > 0) {
+                std::memcpy(ns.entries, payload + sizeof(uint8_t), ns.count * sizeof(NpcEntryWire));
+            }
+            std::lock_guard<std::mutex> lock(mtx_);
+            pending_npc_snapshot_ = ns;
+            has_pending_npc_snapshot_ = true;
         } else if (ptype == PacketType::WorldTime && hdr.payload_len >= sizeof(WorldTimePayload)) {
             WorldTimePayload wt{};
             std::memcpy(&wt, payload, sizeof(wt));

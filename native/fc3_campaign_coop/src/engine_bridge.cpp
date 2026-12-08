@@ -356,6 +356,7 @@ function FC3Coop_DoCutsceneSkip()
     if (s.csEnt ~= nil and s.csSeq ~= nil and GetSequenceManager ~= nil) then
         local ok, sm = pcall(GetSequenceManager);
         if (ok and sm ~= nil) then pcall(sm.SkipCinematicSequence, sm, s.csEnt, s.csSeq); end;
+        DoConsoleCommand("__coop:cutscene_end:" .. tostring(s.csSeq or 0));
         s.csEnt, s.csSeq = nil, nil;
     end;
     if (CAPI_Cinema ~= nil and CAPI_Cinema.StopFullscreenVideo ~= nil) then
@@ -620,6 +621,32 @@ function FC3Coop_BindSpawn(netStr, arch, x, y, z)
     end;
 end;
 
+function FC3Coop_SyncVehicle(player)
+    if (FC3CoopRT.ticks % 2 ~= 0 or CAPI_Pawn == nil or CAPI_Pawn.GetPawnVehicle == nil) then return; end;
+    local ok, veh = pcall(CAPI_Pawn.GetPawnVehicle, player);
+    if (ok and veh ~= nil and veh ~= GetInvalidEntityId() and IsEntityValid(veh)) then
+        local vx = CAPI_Entity.GetEntityPosition(veh, 0);
+        local vy = CAPI_Entity.GetEntityPosition(veh, 1);
+        local vz = CAPI_Entity.GetEntityPosition(veh, 2);
+        local vyaw = CAPI_Entity.GetEntityAngle(veh, 2) or 0;
+        if (vx ~= nil and vy ~= nil and vz ~= nil) then
+            DoConsoleCommand("__coop:pub_vehicle:" .. tostring(veh) .. ":" .. vx .. ":" .. vy .. ":" .. vz .. ":" .. vyaw);
+        end;
+    end;
+end;
+
+function FC3Coop_ApplyVehicle()
+    local has, idStr, vx, vy, vz, vyaw = DoConsoleCommand("__coop:pop_vehicle");
+    if (not has or idStr == nil) then return; end;
+    idStr = tonumber(idStr);
+    if (idStr ~= nil and IsEntityValid(idStr) and CAPI_Entity.IsEntityLoaded(idStr)) then
+        pcall(CAPI_Entity.SetEntityPositionVec3, idStr, { vx, vy, vz });
+        if (vyaw ~= nil and CAPI_Entity.SetEntityAngle ~= nil) then
+            pcall(CAPI_Entity.SetEntityAngle, idStr, 2, vyaw);
+        end;
+    end;
+end;
+
 function FC3Coop_DoEntitySpawns()
     local has, netStr, arch, x, y, z = DoConsoleCommand("__coop:pop_entity_spawn");
     if (not has or netStr == nil or arch == nil or SpawnEntityFromArchetype == nil) then return; end;
@@ -635,6 +662,7 @@ function FC3Coop_Tick()
     FC3Coop_DoMissions();
     FC3Coop_DoWorldProgress();
     FC3Coop_DoEntitySpawns();
+    FC3Coop_ApplyVehicle();
     if (GetLocalPlayerId == nil or CAPI_Entity == nil) then return; end;
     local player = GetLocalPlayerId();
     if (player == nil or player == GetInvalidEntityId() or not CAPI_Entity.IsEntityLoaded(player)) then
@@ -645,6 +673,7 @@ function FC3Coop_Tick()
     s.py = CAPI_Entity.GetEntityPosition(player, 1);
     s.pz = CAPI_Entity.GetEntityPosition(player, 2);
     FC3Coop_PublishLocal(player);
+    FC3Coop_SyncVehicle(player);
     FC3Coop_SyncTime();
     FC3Coop_DoCombat(player);
     -- Wait ~3 seconds (180 ticks at 60 Hz) after world load before spawning remote bodies
@@ -1192,6 +1221,62 @@ int EngineBridge::on_lua_console_command(void* L) {
             log_msg("[EngineBridge] Host started cutscene seq=%u -> broadcast reliable CutsceneCtrl(START).", seq_hash);
         }
         lua_push_bool(L, true);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "cutscene_end:", 13) == 0 && net_) {
+        const uint32_t seq_hash = static_cast<uint32_t>(std::strtoul(sub + 13, nullptr, 10));
+        if (net_->is_host()) {
+            CutscenePayload cs{};
+            cs.action = 2; // END
+            cs.sequence_hash = seq_hash;
+            RemotePlayerState host_st{};
+            if (net_->get_player_state(0, host_st)) {
+                cs.post_spawn.x = host_st.transform.pos[0];
+                cs.post_spawn.y = host_st.transform.pos[1];
+                cs.post_spawn.z = host_st.transform.pos[2];
+                cs.post_spawn.yaw = host_st.transform.angles[2];
+            }
+            net_->broadcast_cutscene(cs);
+            log_msg("[EngineBridge] Host ended cutscene seq=%u -> broadcast reliable CutsceneCtrl(END).", seq_hash);
+        }
+        lua_push_bool(L, true);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "pub_vehicle:", 12) == 0 && net_) {
+        unsigned long long vid = 0;
+        float vx = 0, vy = 0, vz = 0, vyaw = 0;
+        if (std::sscanf(sub + 12, "%llu:%f:%f:%f:%f", &vid, &vx, &vy, &vz, &vyaw) == 5) {
+            VehicleStatePayload vs{};
+            vs.vehicle_net_id = net_->entity_ids().to_net(static_cast<uint64_t>(vid));
+            vs.driver_slot = net_->local_slot();
+            vs.seat_mask = static_cast<uint8_t>(1u << (vs.driver_slot & 3u));
+            vs.pos[0] = vx; vs.pos[1] = vy; vs.pos[2] = vz;
+            vs.angles[2] = vyaw;
+            net_->publish_vehicle_state(vs);
+            lua_push_bool(L, true);
+            return 1;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "pop_vehicle") == 0 && net_ && fn_lua_pushstring_esi_) {
+        VehicleStatePayload vs{};
+        if (net_->consume_vehicle_state(vs) && vs.driver_slot != net_->local_slot()) {
+            const uint64_t local_id = net_->entity_ids().to_local(vs.vehicle_net_id);
+            char id_str[32] = {};
+            std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(local_id));
+            lua_push_bool(L, true);
+            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            lua_push_float(L, vs.pos[0]);
+            lua_push_float(L, vs.pos[1]);
+            lua_push_float(L, vs.pos[2]);
+            lua_push_float(L, vs.angles[2]);
+            return 6;
+        }
+        lua_push_bool(L, false);
         return 1;
     }
 

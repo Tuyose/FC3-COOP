@@ -40,6 +40,8 @@ enum class PacketType : uint8_t {
     AckOnly = 18,
     Ping = 19,
     Pong = 20,
+    VehicleState = 21,
+    NpcSnapshot = 22,
 };
 
 enum class WelcomeStatus : uint8_t {
@@ -197,6 +199,31 @@ struct DisconnectPayload {
 struct PingPongPayload {
     uint32_t sent_ms;
     uint32_t seq;
+};
+
+struct VehicleStatePayload {
+    uint64_t vehicle_net_id;
+    uint8_t driver_slot;     // 0..3 or 0xFF if empty
+    uint8_t seat_mask;       // Bit i set if slot i is inside this vehicle
+    float pos[3];
+    float angles[3];
+    float vel[3];
+    float speed;
+};
+
+struct NpcEntryWire {
+    uint64_t net_id;
+    float pos[3];
+    float yaw;
+    uint8_t flags;           // bit0=alive, bit1=alerted, bit2=in_combat
+    uint8_t health_pct;      // 0..100
+};
+
+constexpr size_t MAX_NPC_SNAPSHOT_ENTRIES = 16;
+
+struct NpcSnapshotPayload {
+    uint8_t count;           // <= MAX_NPC_SNAPSHOT_ENTRIES
+    NpcEntryWire entries[MAX_NPC_SNAPSHOT_ENTRIES];
 };
 #pragma pack(pop)
 

@@ -104,6 +104,12 @@ public:
     bool get_player_state(uint8_t slot, RemotePlayerState& out) const;
     bool sample_interpolated_player(uint8_t slot, uint64_t now_ms, InterpolatedPlayerState& out) const;
 
+    // Unreliable sequenced shared vehicle & host-authoritative enemy AI snapshots
+    void publish_vehicle_state(const VehicleStatePayload& vs);
+    bool consume_vehicle_state(VehicleStatePayload& out);
+    void publish_npc_snapshot(const NpcSnapshotPayload& ns);
+    bool consume_npc_snapshot(NpcSnapshotPayload& out);
+
     // Reliable gameplay & session broadcasts
     void broadcast_tether(const TetherPayload& pos);
     void broadcast_cutscene(const CutscenePayload& cs);
@@ -219,6 +225,10 @@ private:
     std::vector<WorldProgressPayload> pending_world_progress_;
     WorldTimePayload pending_world_time_{};
     bool has_pending_world_time_ = false;
+    VehicleStatePayload pending_vehicle_{};
+    bool has_pending_vehicle_ = false;
+    NpcSnapshotPayload pending_npc_snapshot_{};
+    bool has_pending_npc_snapshot_ = false;
 
     // Host-authoritative session state replayed reliably to mid-game joiners / rejoiners
     std::atomic<uint32_t> next_mission_event_id_{1};

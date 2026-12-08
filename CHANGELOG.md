@@ -1,5 +1,15 @@
 # Changelog — Far Cry 3 Campaign Co-op
 
+## v2.0.0-rc1 (Shared Vehicle Sync + NpcSnapshot Protocol + Cutscene End + Release Packaging) — 2026-12-08
+- **Shared Vehicle Sync (`protocol.h`, `coop_net.h/.cpp`, `engine_bridge.cpp`):**
+  - Added `PacketType::VehicleState` (`VehicleStatePayload`), Host relay, and Lua `__coop:pub_vehicle` / `__coop:pop_vehicle` runtime hooks.
+- **Host-Authoritative AI Snapshot Protocol (`protocol.h`, `coop_net.h/.cpp`):**
+  - Added `PacketType::NpcSnapshot` (`NpcSnapshotPayload`, up to 16 active enemies per snapshot) with verified Host->Guest delivery.
+- **Cutscene End Coordination (`engine_bridge.cpp`):**
+  - Added `__coop:cutscene_end:<seq>` broadcasting reliable `CutsceneCtrl(END)` with Host's post-cutscene position.
+- **Release Packaging & Full Verification:**
+  - Bumped `APP_VERSION` to `2.0.0-rc1`; verified 18/18 native tests, PE exports, and full 21-test Python discovery suite.
+
 ## v2.0.0-alpha.5 (Runtime EntitySpawn Binding + PMS Sprint/ShotWeapon Sync) — 2026-12-08
 - **End-to-End Runtime `EntitySpawn` Binding (`src/engine_bridge.cpp`, `src/coop_net.h/.cpp`):**
   - Wired `__coop:pop_entity_spawn` and `FC3Coop_DoEntitySpawns()` so dynamically spawned entities sent reliably by Host are instantiated on Guests via `SpawnEntityFromArchetype` and bound in `EntityIdMapper` (`__coop:bind_entity`).

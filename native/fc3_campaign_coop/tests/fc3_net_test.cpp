@@ -503,6 +503,32 @@ void test_combat_death_and_world_time_sync() {
     CHECK(wt2.hour == 14 && wt2.minute == 35 && wt2.second == 12);
     std::printf("[PASS] Reliable WorldTime sync (Host 14:35:12 -> all guests)\n");
 
+    // 3. Shared VehicleState relay (Guest1 -> Host -> Guest2)
+    fc3coop::VehicleStatePayload vs{};
+    vs.vehicle_net_id = 13081874663062711111ULL;
+    vs.driver_slot = g1.local_slot();
+    vs.seat_mask = static_cast<uint8_t>(1u << g1.local_slot());
+    vs.pos[0] = 250.5f; vs.pos[1] = -120.25f; vs.pos[2] = 18.0f;
+    vs.angles[2] = 1.25f;
+    g1.publish_vehicle_state(vs);
+    fc3coop::VehicleStatePayload h_vs{}, g2_vs{};
+    CHECK(wait_until([&]() { return host.consume_vehicle_state(h_vs); }));
+    CHECK(wait_until([&]() { return g2.consume_vehicle_state(g2_vs); }));
+    CHECK(h_vs.vehicle_net_id == vs.vehicle_net_id && near_eq(h_vs.pos[0], 250.5f));
+    CHECK(g2_vs.vehicle_net_id == vs.vehicle_net_id && near_eq(g2_vs.angles[2], 1.25f));
+    std::printf("[PASS] Shared VehicleState relay (Guest1 -> Host -> Guest2)\n");
+
+    // 4. Host-authoritative NpcSnapshot broadcast (Host -> Guests)
+    fc3coop::NpcSnapshotPayload ns{};
+    ns.count = 2;
+    ns.entries[0] = {kEnemyId, {10.0f, 20.0f, 30.0f}, 0.5f, 0x05, 80};
+    ns.entries[1] = {kEnemyId + 1, {15.0f, 25.0f, 30.0f}, -1.0f, 0x03, 100};
+    host.publish_npc_snapshot(ns);
+    fc3coop::NpcSnapshotPayload rx_ns{};
+    CHECK(wait_until([&]() { return g1.consume_npc_snapshot(rx_ns); }));
+    CHECK(rx_ns.count == 2 && rx_ns.entries[0].net_id == kEnemyId && rx_ns.entries[0].health_pct == 80);
+    std::printf("[PASS] Host-authoritative NpcSnapshot broadcast (Host -> Guests)\n");
+
     g2.stop();
     g1.stop();
     host.stop();
