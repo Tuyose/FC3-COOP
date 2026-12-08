@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-APP_VERSION = "0.2.2"
+APP_VERSION = "0.2.3"
 GITHUB_REPO = "sockmilk1/FC3-Campaign-Coop"
 EXE_ASSET_NAME = "FC3_Campaign_Coop.exe"
 CHECKSUM_ASSET_NAME = "SHA256SUMS.txt"
@@ -167,31 +167,50 @@ def is_frozen_exe() -> bool:
     return bool(getattr(sys, "frozen", False)) and Path(sys.executable).suffix.lower() == ".exe"
 
 
+def _clean_env_for_relaunch() -> dict[str, str]:
+    """Strip PyInstaller onefile env vars so the relaunched .exe unpacks its own _MEIPASS."""
+    drop_prefixes = ("_PYI_", "_MEI", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH")
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith(drop_prefixes)}
+
+
 def launch_self_replace_and_restart(current_exe: Path, new_exe: Path, pid: int | None = None) -> None:
-    """Spawn a detached helper script to wait for exit, swap the .exe, and relaunch."""
+    """Spawn a detached PowerShell helper to wait for exit (child + PyInstaller bootloader), swap, and relaunch."""
     pid = pid or os.getpid()
-    bat = Path(tempfile.gettempdir()) / f"fc3_coop_update_{pid}.cmd"
-    cur_s = str(current_exe.resolve())
-    new_s = str(new_exe.resolve())
+    ppid = os.getppid() if is_frozen_exe() else 0
+    ps1 = Path(tempfile.gettempdir()) / f"fc3_coop_update_{pid}.ps1"
+    cur_s = str(current_exe.resolve()).replace("'", "''")
+    new_s = str(new_exe.resolve()).replace("'", "''")
+    cur_dir = str(current_exe.resolve().parent).replace("'", "''")
     script = (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        f"set PID={pid}\r\n"
-        "for /L %%i in (1,1,30) do (\r\n"
-        "  tasklist /FI \"PID eq %PID%\" 2>nul | find \"%PID%\" >nul\r\n"
-        "  if errorlevel 1 goto swap\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        ")\r\n"
-        ":swap\r\n"
-        "for /L %%i in (1,1,10) do (\r\n"
-        f"  move /Y \"{new_s}\" \"{cur_s}\" >nul 2>nul\r\n"
-        "  if not errorlevel 1 goto launch\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        ")\r\n"
-        ":launch\r\n"
-        f"start \"\" \"{cur_s}\"\r\n"
-        "del \"%~f0\" >nul 2>nul\r\n"
+        f"$pids = @({pid}, {ppid}) | Where-Object {{ $_ -gt 0 }}\r\n"
+        "for ($i = 0; $i -lt 40; $i++) {\r\n"
+        "    $alive = $false\r\n"
+        "    foreach ($p in $pids) {\r\n"
+        "        if (Get-Process -Id $p -ErrorAction SilentlyContinue) { $alive = $true }\r\n"
+        "    }\r\n"
+        "    if (-not $alive) { break }\r\n"
+        "    Start-Sleep -Milliseconds 250\r\n"
+        "}\r\n"
+        "Start-Sleep -Milliseconds 300\r\n"
+        "$swapped = $false\r\n"
+        "for ($i = 0; $i -lt 20; $i++) {\r\n"
+        "    try {\r\n"
+        f"        Move-Item -LiteralPath '{new_s}' -Destination '{cur_s}' -Force -ErrorAction Stop\r\n"
+        "        $swapped = $true\r\n"
+        "        break\r\n"
+        "    } catch {\r\n"
+        "        Start-Sleep -Milliseconds 300\r\n"
+        "    }\r\n"
+        "}\r\n"
+        f"Start-Process -FilePath '{cur_s}' -WorkingDirectory '{cur_dir}'\r\n"
+        "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
     )
-    bat.write_text(script, encoding="ascii")
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(["cmd.exe", "/C", str(bat)], creationflags=creationflags, close_fds=True)
+    ps1.write_text(script, encoding="utf-8")
+    # Never combine CREATE_NO_WINDOW with DETACHED_PROCESS (invalid on Windows CreateProcess)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+        creationflags=creationflags,
+        env=_clean_env_for_relaunch(),
+        close_fds=True,
+    )
