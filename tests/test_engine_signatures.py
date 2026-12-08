@@ -20,6 +20,10 @@ EXPECTED_PROLOGUES = {
     "Native_GetEntityPos": bytes.fromhex("55 8b ec 83 e4 f8 83 ec 08 8b 45 10"),
     "Native_GetEntityAngles": bytes.fromhex("55 8b ec 83 ec 10 8b 08 8b 40 04 53"),
     "Lua_PushStringEsi": bytes.fromhex("55 8b ec 51 8b 45 08 53 57 85 c0 75"),
+    "LuaD_ProtectedParser": bytes.fromhex("55 8b ec 83 e4 f8 83 ec 14 53"),
+    "Lua_GetS": bytes.fromhex("55 8b ec 8b 45 0c 8b 48 04 85"),
+    "LuaD_Pcall": bytes.fromhex("55 8b ec 83 ec 10 53 56 57 8b"),
+    "Lua_FCall": bytes.fromhex("55 8b ec 8b 45 0c 8b 48 04 8b"),
 }
 
 MODULE_RVAS = {
@@ -30,6 +34,10 @@ MODULE_RVAS = {
         "Native_GetEntityPos": 0x00657B80,
         "Native_GetEntityAngles": 0x017C1680,
         "Lua_PushStringEsi": 0x016168A0,
+        "LuaD_ProtectedParser": 0x01605260,
+        "Lua_GetS": 0x01612030,
+        "LuaD_Pcall": 0x01604D90,
+        "Lua_FCall": 0x01616030,
     },
     "FC3_d3d11.dll": {
         "CTimer_Update": 0x01638970,
@@ -38,6 +46,10 @@ MODULE_RVAS = {
         "Native_GetEntityPos": 0x0065ED70,
         "Native_GetEntityAngles": 0x017D22C0,
         "Lua_PushStringEsi": 0x01627800,
+        "LuaD_ProtectedParser": 0x016161A0,
+        "Lua_GetS": 0x01622F90,
+        "LuaD_Pcall": 0x01615CD0,
+        "Lua_FCall": 0x01626F90,
     },
 }
 

@@ -10,7 +10,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "dist/FriendPackage"
 ZIP = ROOT / "dist/FC3_Friend.zip"
-SKIP_ZIP = Path.home() / "Desktop/Skip Cutscenes-260-1-1-1656621455.zip"
+SKIP_ZIP_CANDIDATES = (
+    Path.home() / "Desktop/Skip Cutscenes-260-1-1-1656621455.zip",
+    ROOT / "build/SkipCutscenes.zip",
+)
 NATIVE_DLL = ROOT / "build/native_x86/bin/Release/dinput8.dll"
 
 BAT = """@echo off
@@ -81,7 +84,10 @@ def build() -> Path:
         (PACKAGE / f"{name}.bat").write_text(BAT.format(command=command), encoding="ascii", newline="\r\n")
     (PACKAGE / "Report.bat").write_text(REPORT_BAT, encoding="ascii", newline="\r\n")
     (PACKAGE / "README.txt").write_text(README, encoding="ascii", newline="\r\n")
-    shutil.copyfile(SKIP_ZIP, PACKAGE / "SkipCutscenes.zip")
+    skip_zip = next((p for p in SKIP_ZIP_CANDIDATES if p.is_file()), None)
+    if skip_zip is None:
+        raise FileNotFoundError(f"SkipCutscenes.zip not found in any of: {SKIP_ZIP_CANDIDATES}")
+    shutil.copyfile(skip_zip, PACKAGE / "SkipCutscenes.zip")
     with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(PACKAGE.rglob("*")):
             name = path.relative_to(PACKAGE).as_posix()

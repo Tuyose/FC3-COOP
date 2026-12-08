@@ -51,6 +51,11 @@ struct EngineRvaSet {
     uintptr_t get_entity_pos;
     uintptr_t get_entity_angles;
     uintptr_t lua_pushstring_esi;
+    uintptr_t lua_mgr_global;
+    uintptr_t lua_protectedparser;
+    uintptr_t lua_getS;
+    uintptr_t lua_pcall;
+    uintptr_t lua_f_call;
 };
 
 constexpr EngineRvaSet kDx9Rvas = {
@@ -60,6 +65,11 @@ constexpr EngineRvaSet kDx9Rvas = {
     0x00657B80u, // Native_GetEntityPos
     0x017C1680u, // Native_GetEntityAngles
     0x016168A0u, // lua_pushstring (L in ESI)
+    0x02804B50u, // g_pLuaMgr
+    0x01605260u, // luaD_protectedparser
+    0x01612030u, // getS
+    0x01604D90u, // luaD_pcall
+    0x01616030u, // f_call
 };
 
 constexpr EngineRvaSet kDx11Rvas = {
@@ -69,14 +79,23 @@ constexpr EngineRvaSet kDx11Rvas = {
     0x0065ED70u, // Native_GetEntityPos
     0x017D22C0u, // Native_GetEntityAngles
     0x01627800u, // lua_pushstring (L in ESI)
+    0x02829C48u, // g_pLuaMgr
+    0x016161A0u, // luaD_protectedparser
+    0x01622F90u, // getS
+    0x01615CD0u, // luaD_pcall
+    0x01626F90u, // f_call
 };
 
-constexpr uint8_t kPrologueCTimerUpdate[9]      = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0xFF, 0x46, 0x08};
-constexpr uint8_t kPrologueLuaDoConsole[11]     = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x56, 0x57, 0x8B, 0x7D, 0x08};
-constexpr uint8_t kPrologueGetLocalPlayerId[5]  = {0x55, 0x8B, 0xEC, 0x51, 0xA1};
-constexpr uint8_t kPrologueGetEntityPos[12]     = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08, 0x8B, 0x45, 0x10};
-constexpr uint8_t kPrologueGetEntityAngles[12]  = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10, 0x8B, 0x08, 0x8B, 0x40, 0x04, 0x53};
-constexpr uint8_t kPrologueLuaPushStringEsi[12] = {0x55, 0x8B, 0xEC, 0x51, 0x8B, 0x45, 0x08, 0x53, 0x57, 0x85, 0xC0, 0x75};
+constexpr uint8_t kPrologueCTimerUpdate[9]        = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0xFF, 0x46, 0x08};
+constexpr uint8_t kPrologueLuaDoConsole[11]       = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x56, 0x57, 0x8B, 0x7D, 0x08};
+constexpr uint8_t kPrologueGetLocalPlayerId[5]    = {0x55, 0x8B, 0xEC, 0x51, 0xA1};
+constexpr uint8_t kPrologueGetEntityPos[12]       = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08, 0x8B, 0x45, 0x10};
+constexpr uint8_t kPrologueGetEntityAngles[12]    = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10, 0x8B, 0x08, 0x8B, 0x40, 0x04, 0x53};
+constexpr uint8_t kPrologueLuaPushStringEsi[12]   = {0x55, 0x8B, 0xEC, 0x51, 0x8B, 0x45, 0x08, 0x53, 0x57, 0x85, 0xC0, 0x75};
+constexpr uint8_t kPrologueLuaProtParser[10]      = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x14, 0x53};
+constexpr uint8_t kPrologueLuaGetS[10]            = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x0C, 0x8B, 0x48, 0x04, 0x85};
+constexpr uint8_t kPrologueLuaPcall[10]           = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10, 0x53, 0x56, 0x57, 0x8B};
+constexpr uint8_t kPrologueLuaFCall[10]           = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x0C, 0x8B, 0x48, 0x04, 0x8B};
 
 bool verify_prologue(const ModuleRange& mod, uintptr_t rva, const uint8_t* expected, size_t len, const char* label) {
     if (rva + len > mod.size) {
@@ -219,6 +238,231 @@ bool query_local_player_seh(
     }
 }
 
+struct LuaLoadS {
+    const char* s;
+    size_t size;
+};
+
+struct LuaZIO {
+    size_t n;
+    const char* p;
+    void* reader;
+    void* data;
+    void* L;
+};
+
+struct LuaCallS {
+    void* func;
+    int nresults;
+};
+
+// Embedded self-contained 4-player Lua runtime injected directly into the live game lua_State*
+// from CTimer::Update — works on any save, any chapter, with or without patch.fat Lua edits!
+const char* const kCoopBootstrapLua = R"LUA(
+FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0 };
+
+FC3CoopRT.archetypes = {
+    [0] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
+    [1] = "FC3_NPC:Companions/BaseCompanion_FC3.WIL_050_Olivier",
+    [2] = "FC3_NPC:Merc/BaseMerc_FC3.Rebel_Assaulter.Rebel_Assaulter_Allied",
+    [3] = "FC3_NPC:Villagers/BaseVillager_FC3.Villager_Poor_Male",
+};
+
+function FC3Coop_Log(msg)
+    DoConsoleCommand("__coop:log:" .. tostring(msg));
+end;
+
+function FC3Coop_Tick()
+    local s = FC3CoopRT;
+    s.ticks = s.ticks + 1;
+
+    local player = GetLocalPlayerId();
+    if (player == nil or player == GetInvalidEntityId() or not CAPI_Entity.IsEntityLoaded(player)) then
+        return;
+    end;
+
+    local px = CAPI_Entity.GetEntityPosition(player, 0);
+    local py = CAPI_Entity.GetEntityPosition(player, 1);
+    local pz = CAPI_Entity.GetEntityPosition(player, 2);
+
+    local conn, localSlot, peerCount, tetherRadius = DoConsoleCommand("__coop:info");
+    tetherRadius = tetherRadius or 110;
+    local maxDistSq = tetherRadius * tetherRadius;
+
+    -- F9 Teleport-to-Host handler
+    local wantTether, hx, hy, hz = DoConsoleCommand("__coop:pop_tether");
+    if (wantTether and hx and hy and hz) then
+        local dest = { hx + 1.5, hy, hz + 0.25 };
+        local okTel = pcall(function() CAPI_Entity.TeleportEntityPos(player, dest, true); end);
+        if (not okTel) then
+            pcall(function() CAPI_Entity.SetEntityPositionVec3(player, dest); end);
+        end;
+        px, py, pz = hx + 1.5, hy, hz + 0.25;
+        FC3Coop_Log("F9 teleported local player to host (" .. string.format("%.1f, %.1f, %.1f", hx, hy, hz) .. ")");
+    end;
+
+    for slot = 0, 3 do
+        local active, x, y, z, rx, ry, rz = DoConsoleCommand("__coop:peer:" .. slot);
+        local p = s.peers[slot];
+        if (not active) then
+            if (p and p.entity ~= nil) then
+                if (IsEntityValid(p.entity)) then
+                    pcall(function() CAPI_Entity.RemoveEntity(p.entity); end);
+                end;
+                s.peers[slot] = nil;
+                FC3Coop_Log("Removed body for disconnected slot " .. slot);
+            end;
+        else
+            if (p == nil) then
+                p = { attempts = 0, lastAttempt = nil, acquired = false, acquireTick = nil, unloaded = 0 };
+                s.peers[slot] = p;
+            end;
+            local distSq = (x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2;
+            if (distSq <= maxDistSq) then
+                if (p.entity == nil or not IsEntityValid(p.entity)) then
+                    local wait = p.attempts < 10 and 20 or 100;
+                    if (p.lastAttempt == nil or s.ticks - p.lastAttempt >= wait) then
+                        local arch = s.archetypes[slot] or s.archetypes[3];
+                        if (p.attempts % 2 == 1) then
+                            arch = s.archetypes[3];
+                        end;
+                        p.attempts = p.attempts + 1;
+                        p.lastAttempt = s.ticks;
+                        p.acquired, p.acquireTick, p.unloaded = false, nil, 0;
+                        p.entity = SpawnEntityFromArchetype(arch, x, y, z, rx or 0, ry or 0, rz or 0);
+                        FC3Coop_Log("Slot " .. slot .. " spawn #" .. p.attempts .. " (" .. arch .. ") -> " .. tostring(p.entity));
+                    end;
+                end;
+
+                local ent = p.entity;
+                local valid = ent ~= nil and IsEntityValid(ent);
+                local loaded = valid and CAPI_Entity.IsEntityLoaded(ent);
+                if (loaded) then
+                    p.unloaded = 0;
+                    if (not p.acquired and (p.acquireTick == nil or s.ticks - p.acquireTick >= 20)) then
+                        p.acquireTick = s.ticks;
+                        local ok, res = pcall(function() return CAPI_AI.AcquireControl(ent, true); end);
+                        p.acquired = ok and res == true;
+                        if (p.acquired) then
+                            pcall(function() CAPI_Pawn.ShutdownGOSM(ent); end);
+                            FC3Coop_Log("Slot " .. slot .. " body loaded & AI control acquired");
+                        end;
+                    end;
+                    CAPI_Entity.SetEntityPositionVec3(ent, { x, y, z });
+                    CAPI_Entity.SetEntityAngles(ent, { rx or 0, ry or 0, rz or 0 });
+                elseif (ent ~= nil) then
+                    p.unloaded = p.unloaded + 1;
+                    if (p.unloaded >= 100) then
+                        if (valid) then pcall(function() CAPI_Entity.RemoveEntity(ent); end); end;
+                        p.entity, p.unloaded = nil, 0;
+                        FC3Coop_Log("Slot " .. slot .. " body unloaded for 5s; respawning");
+                    end;
+                end;
+            end;
+        end;
+    end;
+end;
+
+FC3Coop_Log("Direct native Lua runtime initialized");
+)LUA";
+
+int run_lua_string_seh(
+    void* L,
+    uintptr_t fn_prot_parser,
+    uintptr_t fn_getS,
+    uintptr_t fn_pcall,
+    uintptr_t fn_f_call,
+    const char* code,
+    const char* chunk_name,
+    char* err_buf,
+    size_t err_buf_sz) {
+    if (err_buf && err_buf_sz > 0) err_buf[0] = '\0';
+    __try {
+        if (!L || !fn_prot_parser || !fn_getS || !fn_pcall || !fn_f_call || !code) return -1;
+
+        auto** top_slot = reinterpret_cast<LuaTValue**>(reinterpret_cast<uint8_t*>(L) + 0x08);
+        LuaTValue* saved_top = *top_slot;
+
+        LuaLoadS ls{};
+        ls.s = code;
+        ls.size = std::strlen(code);
+
+        LuaZIO zio{};
+        zio.n = 0;
+        zio.p = nullptr;
+        zio.reader = reinterpret_cast<void*>(fn_getS);
+        zio.data = &ls;
+        zio.L = L;
+
+        int load_rc = 0;
+        LuaZIO* zio_ptr = &zio;
+        __asm {
+            push L
+            mov eax, zio_ptr
+            mov ecx, chunk_name
+            call fn_prot_parser
+            add esp, 4
+            mov load_rc, eax
+        }
+
+        if (load_rc != 0) {
+            LuaTValue* cur_top = *top_slot;
+            if (cur_top > saved_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
+                std::strncpy(err_buf, reinterpret_cast<const char*>(cur_top[-1].v.gc) + 0x10, err_buf_sz - 1);
+                err_buf[err_buf_sz - 1] = '\0';
+            }
+            *top_slot = saved_top;
+            return load_rc;
+        }
+
+        LuaTValue* func_slot = (*top_slot) - 1;
+        auto* stack_base = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(L) + 0x20);
+        ptrdiff_t old_top = reinterpret_cast<uint8_t*>(func_slot) - stack_base;
+
+        LuaCallS cs{};
+        cs.func = func_slot;
+        cs.nresults = 0;
+        LuaCallS* cs_ptr = &cs;
+
+        int call_rc = 0;
+        __asm {
+            push old_top
+            push cs_ptr
+            push fn_f_call
+            xor edx, edx
+            mov eax, L
+            call fn_pcall
+            add esp, 12
+            mov call_rc, eax
+        }
+
+        if (call_rc != 0) {
+            LuaTValue* cur_top = *top_slot;
+            if (cur_top > saved_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
+                std::strncpy(err_buf, reinterpret_cast<const char*>(cur_top[-1].v.gc) + 0x10, err_buf_sz - 1);
+                err_buf[err_buf_sz - 1] = '\0';
+            }
+        }
+        *top_slot = saved_top;
+        return call_rc;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (err_buf && err_buf_sz > 1) {
+            std::strncpy(err_buf, "SEH exception during Lua exec", err_buf_sz - 1);
+            err_buf[err_buf_sz - 1] = '\0';
+        }
+        return -2;
+    }
+}
+
+void* read_lua_state_seh(void* const* pp_lua_mgr) {
+    __try {
+        if (!pp_lua_mgr || !*pp_lua_mgr) return nullptr;
+        return *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(*pp_lua_mgr) + 0x04);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 } // namespace
 
 EngineBridge::~EngineBridge() {
@@ -245,7 +489,11 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
         !verify_prologue(range, rvas.get_local_player_id, kPrologueGetLocalPlayerId, sizeof(kPrologueGetLocalPlayerId), "Native_GetLocalPlayerId") ||
         !verify_prologue(range, rvas.get_entity_pos, kPrologueGetEntityPos, sizeof(kPrologueGetEntityPos), "Native_GetEntityPos") ||
         !verify_prologue(range, rvas.get_entity_angles, kPrologueGetEntityAngles, sizeof(kPrologueGetEntityAngles), "Native_GetEntityAngles") ||
-        !verify_prologue(range, rvas.lua_pushstring_esi, kPrologueLuaPushStringEsi, sizeof(kPrologueLuaPushStringEsi), "lua_pushstring_esi")) {
+        !verify_prologue(range, rvas.lua_pushstring_esi, kPrologueLuaPushStringEsi, sizeof(kPrologueLuaPushStringEsi), "lua_pushstring_esi") ||
+        !verify_prologue(range, rvas.lua_protectedparser, kPrologueLuaProtParser, sizeof(kPrologueLuaProtParser), "luaD_protectedparser") ||
+        !verify_prologue(range, rvas.lua_getS, kPrologueLuaGetS, sizeof(kPrologueLuaGetS), "lua_getS") ||
+        !verify_prologue(range, rvas.lua_pcall, kPrologueLuaPcall, sizeof(kPrologueLuaPcall), "luaD_pcall") ||
+        !verify_prologue(range, rvas.lua_f_call, kPrologueLuaFCall, sizeof(kPrologueLuaFCall), "lua_f_call")) {
         log_msg("[EngineBridge] Aborting hook installation due to unverified engine binary bytes.");
         return false;
     }
@@ -254,12 +502,15 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
     fn_get_entity_pos_ = range.base + rvas.get_entity_pos;
     fn_get_entity_angles_ = range.base + rvas.get_entity_angles;
     fn_lua_pushstring_esi_ = range.base + rvas.lua_pushstring_esi;
+    fn_lua_protectedparser_ = range.base + rvas.lua_protectedparser;
+    fn_lua_getS_ = range.base + rvas.lua_getS;
+    fn_lua_pcall_ = range.base + rvas.lua_pcall;
+    fn_lua_f_call_ = range.base + rvas.lua_f_call;
 
-    // Extract relocated global singleton addresses directly from the verified instructions:
-    // Native_GetLocalPlayerId + 4: A1 <imm32> (mov eax, ds:[g_pPlayerServiceMgr])
-    // Native_GetEntityPos + 15:    8B 15 <imm32> (mov edx, ds:[g_pEntityManager])
+    // Extract relocated global singleton addresses directly from the verified instructions / RVAs
     pp_player_mgr_ = *reinterpret_cast<void* const* const*>(fn_get_local_player_id_ + 5);
     pp_entity_mgr_ = *reinterpret_cast<void* const* const*>(fn_get_entity_pos_ + 17);
+    pp_lua_mgr_ = reinterpret_cast<void* const*>(range.base + rvas.lua_mgr_global);
 
     g_bridge = this;
     g_target_ctimer_update = reinterpret_cast<void*>(range.base + rvas.ctimer_update);
@@ -400,6 +651,35 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
         tf.vel[2] = vel.z;
         tf.health = 100.0f;
         net_->publish_local_transform(tf);
+    }
+
+    // Drive 4-player remote body spawn/sync + F9 teleport directly on the live Lua VM at 20 Hz
+    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 50) {
+        last_lua_tick_ms_ = now_ms;
+        void* L = read_lua_state_seh(pp_lua_mgr_);
+        if (L) {
+            char err_buf[256] = {};
+            if (L != last_lua_state_) {
+                int rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                                            kCoopBootstrapLua, "@fc3coop_init", err_buf, sizeof(err_buf));
+                if (rc == 0) {
+                    last_lua_state_ = L;
+                    log_msg("[LuaExec] Bootstrapped direct 4-player Lua runtime on L=0x%08X",
+                            static_cast<unsigned>(reinterpret_cast<uintptr_t>(L)));
+                } else if (lua_error_count_ < 10) {
+                    ++lua_error_count_;
+                    log_msg("[LuaExec] Bootstrap error rc=%d: %s", rc, err_buf[0] ? err_buf : "<no msg>");
+                }
+            } else {
+                int rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                                            "if FC3Coop_Tick then FC3Coop_Tick() end", "@fc3coop_tick",
+                                            err_buf, sizeof(err_buf));
+                if (rc != 0 && lua_error_count_ < 10) {
+                    ++lua_error_count_;
+                    log_msg("[LuaExec] Tick error rc=%d: %s", rc, err_buf[0] ? err_buf : "<no msg>");
+                }
+            }
+        }
     }
 
     // Periodic heartbeat log every 10 s (first tick logged immediately)

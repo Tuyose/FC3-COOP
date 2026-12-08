@@ -36,8 +36,16 @@ private:
     uintptr_t fn_get_entity_pos_ = 0;
     uintptr_t fn_get_entity_angles_ = 0;
     uintptr_t fn_lua_pushstring_esi_ = 0;
+    uintptr_t fn_lua_protectedparser_ = 0;
+    uintptr_t fn_lua_getS_ = 0;
+    uintptr_t fn_lua_pcall_ = 0;
+    uintptr_t fn_lua_f_call_ = 0;
     void* const* pp_player_mgr_ = nullptr;
     void* const* pp_entity_mgr_ = nullptr;
+    void* const* pp_lua_mgr_ = nullptr;
+    void* last_lua_state_ = nullptr;
+    uint64_t last_lua_tick_ms_ = 0;
+    uint32_t lua_error_count_ = 0;
 
     std::atomic<uint32_t> tick_count_{0};
     std::atomic<uint64_t> last_player_id_{INVALID_ENTITY_ID};
