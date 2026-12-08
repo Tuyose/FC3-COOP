@@ -353,7 +353,6 @@ function FC3Coop_AcquirePeer(slot, p, ent)
     p.acquired = ok and res == true;
     if (p.acquired) then
         pcall(function() CAPI_Entity.SetImmuneToCollisions(ent, true); end);
-        pcall(function() CAPI_Entity.SetPhysicsEnabled(ent, 0); end);
         FC3Coop_Log("Slot " .. slot .. " body loaded & AI control acquired");
     end;
 end;
