@@ -706,7 +706,9 @@ int run_lua_string_seh(
         if (!L || !fn_prot_parser || !fn_getS || !fn_pcall || !fn_f_call || !code) return -1;
 
         auto** top_slot = reinterpret_cast<LuaTValue**>(reinterpret_cast<uint8_t*>(L) + 0x08);
+        auto** stack_slot = reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(L) + 0x20);
         LuaTValue* saved_top = *top_slot;
+        const ptrdiff_t saved_top_off = reinterpret_cast<uint8_t*>(saved_top) - *stack_slot;
 
         LuaLoadS ls{};
         ls.s = code;
@@ -731,18 +733,18 @@ int run_lua_string_seh(
         }
 
         if (load_rc != 0) {
+            LuaTValue* restored_top = reinterpret_cast<LuaTValue*>(*stack_slot + saved_top_off);
             LuaTValue* cur_top = *top_slot;
-            if (cur_top > saved_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
+            if (cur_top > restored_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
                 std::strncpy(err_buf, reinterpret_cast<const char*>(cur_top[-1].v.gc) + 0x10, err_buf_sz - 1);
                 err_buf[err_buf_sz - 1] = '\0';
             }
-            *top_slot = saved_top;
+            *top_slot = restored_top;
             return load_rc;
         }
 
         LuaTValue* func_slot = (*top_slot) - 1;
-        auto* stack_base = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(L) + 0x20);
-        ptrdiff_t old_top = reinterpret_cast<uint8_t*>(func_slot) - stack_base;
+        ptrdiff_t old_top = reinterpret_cast<uint8_t*>(func_slot) - *stack_slot;
 
         LuaCallS cs{};
         cs.func = func_slot;
@@ -761,14 +763,17 @@ int run_lua_string_seh(
             mov call_rc, eax
         }
 
+        // L->stack may have been reallocated by luaD_reallocstack during fn_pcall;
+        // always restore L->top relative to the CURRENT L->stack!
+        LuaTValue* restored_top = reinterpret_cast<LuaTValue*>(*stack_slot + saved_top_off);
         if (call_rc != 0) {
             LuaTValue* cur_top = *top_slot;
-            if (cur_top > saved_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
+            if (cur_top > restored_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
                 std::strncpy(err_buf, reinterpret_cast<const char*>(cur_top[-1].v.gc) + 0x10, err_buf_sz - 1);
                 err_buf[err_buf_sz - 1] = '\0';
             }
         }
-        *top_slot = saved_top;
+        *top_slot = restored_top;
         return call_rc;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (err_buf && err_buf_sz > 1) {
@@ -792,14 +797,20 @@ int call_cached_lua_fn_seh(
         if (!L || !fn_pcall || !fn_f_call || !fn_gc || fn_tt != LUA_TFUNCTION_TAG) return -1;
 
         auto** top_slot = reinterpret_cast<LuaTValue**>(reinterpret_cast<uint8_t*>(L) + 0x08);
+        auto* stack_last = *reinterpret_cast<LuaTValue* const*>(reinterpret_cast<const uint8_t*>(L) + 0x1C);
+        auto** stack_slot = reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(L) + 0x20);
         LuaTValue* saved_top = *top_slot;
+        if (!saved_top || !*stack_slot || (stack_last && (saved_top + 2) >= stack_last)) {
+            return -3; // caller falls back to run_lua_string_seh which grows stack safely
+        }
+        const ptrdiff_t saved_top_off = reinterpret_cast<uint8_t*>(saved_top) - *stack_slot;
+
         LuaTValue* func_slot = saved_top;
         func_slot->v.gc = fn_gc;
         func_slot->tt = fn_tt;
         *top_slot = func_slot + 1;
 
-        auto* stack_base = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(L) + 0x20);
-        ptrdiff_t old_top = reinterpret_cast<uint8_t*>(func_slot) - stack_base;
+        ptrdiff_t old_top = saved_top_off;
 
         LuaCallS cs{};
         cs.func = func_slot;
@@ -818,14 +829,17 @@ int call_cached_lua_fn_seh(
             mov call_rc, eax
         }
 
+        // L->stack may have been reallocated by luaD_reallocstack during fn_pcall;
+        // always restore L->top relative to the CURRENT L->stack!
+        LuaTValue* restored_top = reinterpret_cast<LuaTValue*>(*stack_slot + saved_top_off);
         if (call_rc != 0) {
             LuaTValue* cur_top = *top_slot;
-            if (cur_top > saved_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
+            if (cur_top > restored_top && cur_top[-1].tt == LUA_TSTRING_TAG && cur_top[-1].v.gc && err_buf && err_buf_sz > 1) {
                 std::strncpy(err_buf, reinterpret_cast<const char*>(cur_top[-1].v.gc) + 0x10, err_buf_sz - 1);
                 err_buf[err_buf_sz - 1] = '\0';
             }
         }
-        *top_slot = saved_top;
+        *top_slot = restored_top;
         return call_rc;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (err_buf && err_buf_sz > 1) {
@@ -1083,6 +1097,11 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
                 if (cached_tick_gc_ && cached_tick_tt_ == LUA_TFUNCTION_TAG) {
                     rc = call_cached_lua_fn_seh(L, fn_lua_pcall_, fn_lua_f_call_,
                                                 cached_tick_gc_, cached_tick_tt_, err_buf, sizeof(err_buf));
+                    if (rc == -3) {
+                        rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                                                "if FC3Coop_Tick then FC3Coop_Tick() end", "@fc3coop_tick",
+                                                err_buf, sizeof(err_buf));
+                    }
                 } else {
                     rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
                                             "if FC3Coop_Tick then FC3Coop_Tick() end", "@fc3coop_tick",
