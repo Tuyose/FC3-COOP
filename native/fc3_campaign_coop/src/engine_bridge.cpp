@@ -352,6 +352,8 @@ function FC3Coop_AcquirePeer(slot, p, ent)
     local ok, res = pcall(function() return CAPI_AI.AcquireControl(ent, true); end);
     p.acquired = ok and res == true;
     if (p.acquired) then
+        pcall(function() CAPI_Entity.SetImmuneToCollisions(ent, true); end);
+        pcall(function() CAPI_Entity.SetPhysicsEnabled(ent, 0); end);
         FC3Coop_Log("Slot " .. slot .. " body loaded & AI control acquired");
     end;
 end;
@@ -364,12 +366,13 @@ function FC3Coop_StepPos(p, pos)
     local dx = pos[1] - p.cx;
     local dy = pos[2] - p.cy;
     local dz = pos[3] - p.cz;
-    if (dx * dx + dy * dy + dz * dz > 16.0) then
+    local d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > 25.0) then
         p.cx, p.cy, p.cz = pos[1], pos[2], pos[3];
-    else
-        p.cx = p.cx + dx * 0.35;
-        p.cy = p.cy + dy * 0.35;
-        p.cz = p.cz + dz * 0.35;
+    elseif (d2 > 0.0004) then
+        p.cx = p.cx + dx * 0.16;
+        p.cy = p.cy + dy * 0.16;
+        p.cz = p.cz + dz * 0.16;
     end;
     return { p.cx, p.cy, p.cz };
 end;
