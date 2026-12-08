@@ -484,15 +484,6 @@ bool CoopNet::consume_world_time(WorldTimePayload& out) {
     return true;
 }
 
-void CoopNet::send_custom_version_hello(uint16_t fake_proto_ver) {
-    HelloPayload hp{};
-    hp.client_proto_ver = fake_proto_ver;
-    hp.build_id = COOP_BUILD_ID;
-    hp.client_nonce = client_nonce_;
-    std::strncpy(hp.player_name, cfg_.player_name.c_str(), sizeof(hp.player_name) - 1);
-    send_raw_ex(host_addr_ipv4_, cfg_.sync_port, fake_proto_ver, 0xFFu, PacketType::Hello, &hp, sizeof(hp));
-}
-
 void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t* buf, size_t len) {
     if (len < sizeof(PacketHeader)) return;
     PacketHeader hdr{};

@@ -93,6 +93,8 @@ class App(tk.Tk):
         self.update_var = tk.StringVar(value=f"v{fc3_updater.APP_VERSION} (checking GitHub...)" if auto_check_updates else f"v{fc3_updater.APP_VERSION}")
         self.pending_update: fc3_updater.UpdateInfo | None = None
         self.status_vars = {k: tk.StringVar(value="...") for k in ("game", "install", "laa", "running")}
+        bundled = fc3_setup.find_native_dll()
+        self._bundled_dll_sha = fc3_setup.sha256(bundled) if bundled else ""
         self.buttons: list[ttk.Button] = []
         self.build_ui()
         self.refresh_status()
@@ -318,8 +320,7 @@ class App(tk.Tk):
             dll_path = p / "bin/dinput8.dll"
             has_backup = (p / fc3_setup.BACKUP).is_dir()
             if dll_path.is_file() and has_backup:
-                bundled = fc3_setup.find_native_dll()
-                if bundled and fc3_setup.sha256(dll_path) != fc3_setup.sha256(bundled):
+                if self._bundled_dll_sha and fc3_setup.sha256(dll_path) != self._bundled_dll_sha:
                     self.status_vars["install"].set("update ready (click Install / Update)")
                 else:
                     self.status_vars["install"].set("yes (up to date)")
@@ -328,8 +329,13 @@ class App(tk.Tk):
             laa = []
             for exe in fc3_setup.EXES:
                 try:
-                    _, changed = fc3_setup.enable_pe_laa_bytes((p / exe).read_bytes())
-                    laa.append(not changed)
+                    with (p / exe).open("rb") as f:
+                        hdr = f.read(0x40)
+                        if len(hdr) >= 0x40 and hdr[:2] == b"MZ":
+                            pe_off = int.from_bytes(hdr[0x3C:0x40], "little")
+                            f.seek(pe_off + 22)
+                            chars = int.from_bytes(f.read(2), "little")
+                            laa.append(bool(chars & 0x0020))
                 except OSError:
                     pass
             self.status_vars["laa"].set("on" if laa and all(laa) else "off")

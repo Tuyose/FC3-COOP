@@ -9,7 +9,6 @@ struct Config {
     bool is_host = true;
     bool loopback_mode = false;
     bool debug_log = true;
-    bool legacy_fcxcoop_patches = false; // Off by default: we run the real solo campaign
     uint16_t sync_port = 47353;          // Matches existing firewall port
     uint8_t max_players = 4;
     float tether_radius_m = 110.0f;      // Solo streaming bubble safety threshold

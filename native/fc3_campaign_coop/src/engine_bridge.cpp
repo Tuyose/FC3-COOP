@@ -454,6 +454,12 @@ function FC3Coop_SyncTime()
     end;
 end;
 
+function FC3Coop_DoCombat(player)
+    local has, kind, idStr, val = DoConsoleCommand("__coop:pop_combat");
+    if (not has or idStr == nil or CAPI_Pawn == nil) then return; end;
+    FC3Coop_Log("Combat sync kind=" .. tostring(kind) .. " target=" .. tostring(idStr) .. " val=" .. tostring(val));
+end;
+
 function FC3Coop_Tick()
     local s = FC3CoopRT;
     s.ticks = s.ticks + 1;
@@ -469,6 +475,7 @@ function FC3Coop_Tick()
     s.pz = CAPI_Entity.GetEntityPosition(player, 2);
     FC3Coop_PublishLocal(player);
     FC3Coop_SyncTime();
+    FC3Coop_DoCombat(player);
     local _, _, _, radius = DoConsoleCommand("__coop:info");
     radius = radius or 110;
     s.maxDistSq = radius * radius;

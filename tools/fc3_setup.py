@@ -94,7 +94,8 @@ def ask(question: str, default: str = "") -> str:
 
 
 def check_game_closed() -> None:
-    tasks = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], errors="ignore").lower()
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    tasks = subprocess.check_output(["tasklist", "/FO", "CSV", "/NH"], errors="ignore", creationflags=creationflags).lower()
     if '"farcry3.exe"' in tasks or '"farcry3_d3d11.exe"' in tasks:
         sys.exit("Far Cry 3 is running. Close the game and try again.")
 

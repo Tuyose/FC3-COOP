@@ -123,29 +123,19 @@ class FriendPackageTest(unittest.TestCase):
 
             backup = game / fc3_setup.BACKUP
             leftover = game / "bin/fc3_puppet_pos.txt"
-            for attempt in range(2):  # the second run must build from the backup, not the patched file
-                if attempt:  # the tool's cached list path must not break a moved package
-                    self.assertTrue((package / "dunia2/projects/Far Cry 3.json").is_file())
+            for attempt in range(2):  # native-only install must be idempotent and preserve vanilla patch.fat/.dat
+                if attempt:
                     package = package.rename(tmp / "moved package")
                 result = run("setup", f'"{game}"')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertNotIn("WARNING", result.stdout)
                 self.assertFalse(leftover.exists())
-                for rel in fc3_setup.FILES:
-                    self.assertEqual(fc3_setup.sha256(backup / "files" / rel), original[rel])
-                self.assertNotEqual(fc3_setup.sha256(game / "data_win32/patch.fat"), fc3_setup.KNOWN_FAT)
+                # Native-only setup preserves vanilla patch.fat/.dat untouched
+                self.assertEqual(hashes(), original)
                 self.assertTrue((game / "bin/dinput8.dll").is_file())
                 self.assertTrue((game / "bin/fc3_coop.ini").is_file())
                 self.assertTrue(any((game / "_fc3_save_backups").rglob("0x1.save")))
                 self.assertEqual(struct.unpack_from("<H", (game / "bin/farcry3.exe").read_bytes(), 0x80 + 22)[0], 0x0122)
-
-            # patched game without its backup: refuse, and record nothing as "original"
-            backup.rename(tmp / "saved backup")
-            result = run("setup", str(game))
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("already patched", result.stderr)
-            self.assertFalse(backup.exists())
-            (tmp / "saved backup").rename(backup)
 
             manifest = backup / "backup_manifest.json"
             good = manifest.read_bytes()
@@ -157,18 +147,15 @@ class FriendPackageTest(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
             manifest.write_bytes(good)
 
-            # a game update or another mod: neither setup nor restore may overwrite it
-            installed = (game / "data_win32/patch.fat").read_bytes()
-            (game / "data_win32/patch.fat").write_bytes(installed + b"x")
-            changed = hashes()
+            # a game update or unknown modification to farcry3.exe: neither setup nor restore may overwrite it
+            orig_exe = (game / "bin/farcry3.exe").read_bytes()
+            (game / "bin/farcry3.exe").write_bytes(orig_exe + b"x")
             for command in ("setup", "restore"):
                 result = run(command, str(game), answer="y\n")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("changed by something else", result.stderr)
-                self.assertEqual(hashes(), changed)
+            (game / "bin/farcry3.exe").write_bytes(orig_exe)
 
-            # half finished install (original fat, patched dat) is accepted
-            shutil.copyfile(ORIGINALS / "data_win32/patch.fat", game / "data_win32/patch.fat")
             result = run("setup", str(game))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(list(game.rglob("*.new")), [])

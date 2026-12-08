@@ -47,11 +47,17 @@ void write_minidump(EXCEPTION_POINTERS* ep) {
         PMINIDUMP_CALLBACK_INFORMATION);
 
     auto fn = reinterpret_cast<PFN_MiniDumpWriteDump>(GetProcAddress(dbg, "MiniDumpWriteDump"));
-    if (!fn) return;
+    if (!fn) {
+        FreeLibrary(dbg);
+        return;
+    }
 
     HANDLE hDump = CreateFileW(g_crash_dmp_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hDump == INVALID_HANDLE_VALUE) return;
+    if (hDump == INVALID_HANDLE_VALUE) {
+        FreeLibrary(dbg);
+        return;
+    }
 
     MINIDUMP_EXCEPTION_INFORMATION mei{};
     mei.ThreadId = GetCurrentThreadId();
@@ -62,6 +68,7 @@ void write_minidump(EXCEPTION_POINTERS* ep) {
         MiniDumpNormal | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo);
     fn(GetCurrentProcess(), GetCurrentProcessId(), hDump, dump_type, ep ? &mei : nullptr, nullptr, nullptr);
     CloseHandle(hDump);
+    FreeLibrary(dbg);
 }
 
 LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS* ep) {

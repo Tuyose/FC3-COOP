@@ -266,9 +266,6 @@ public:
     void publish_world_time(uint8_t hour, uint8_t minute, uint8_t second);
     bool consume_world_time(WorldTimePayload& out);
 
-    // Test helper: send an arbitrary raw packet header+payload (e.g. to test version mismatch handling)
-    void send_custom_version_hello(uint16_t fake_proto_ver);
-
     EntityIdMapper& entity_ids() { return entity_ids_; }
     const EntityIdMapper& entity_ids() const { return entity_ids_; }
 

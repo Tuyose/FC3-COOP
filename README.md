@@ -1,26 +1,39 @@
-# Far Cry 3 — 4-Player Campaign Co-op Mod
+# Far Cry 3 — 4-Player Campaign Co-op (`v0.6.0`)
 
-Host-authoritative co-op mod for up to **4 players** through the original **Far Cry 3** solo campaign (`fc3_main`, Patch 1.06).
+Host-authoritative **4-player co-op mod** for the original **Far Cry 3** solo campaign (`fc3_main`, Patch 1.06, DX9 & DX11) — packaged as a single self-updating Windows app.
 
-## Repository Layout
-- [HANDOFF_PROMPT.md](HANDOFF_PROMPT.md) — Current project state, verified binary analysis, safety rules, and Phase 0–5 roadmap.
-- [MASTER_PROMPT.md](MASTER_PROMPT.md) — Master specification and phase pass/fail gates.
-- `native/fc3_campaign_coop/` — 32-bit x86 `dinput8.dll` proxy with MinHook:
-  - Loader-lock-safe `dinput8.dll` forwarding.
-  - Heap-free unhandled crash capture (`bin\fc3_coop_crash.log` + `fc3_coop_crash.dmp`) with 32-bit virtual memory / LAA diagnostics and full module table.
-  - 4-player host-authoritative UDP transport (`CoopNet`, protocol v2, UDP `47353`) with version handshake, 4-player host transform relay, loopback simulator (`SimGrant`), and shared 64-bit `EntityIdMapper`.
-  - Verified `FC3.dll` (DX9) and `FC3_d3d11.dll` (DX11) `CTimer::Update` game-thread tick and zero-file-I/O `DoConsoleCommand("__coop:...")` Lua bridge (`EngineBridge`).
-- `tools/fc3_report.ps1` — Single-file system/GPU/crash collector and reversible 4 GB Large Address Aware (`LARGE_ADDRESS_AWARE`) patcher.
-- `tools/puppet_proof.py` — Patches `fc3_master.fc3_master.lua` with 4-player zero-I/O native bridge sync (with Phase 0 file fallback) and packs `dist/PuppetProofSkip`.
-- `tools/fc3_setup.py` & `tools/make_friend_package.py` — Friend package builder (`dist/FC3_Friend.zip`) with SHA-256 verified backups.
-- `launcher/fc3_coop_launcher.py` — Mod installer, SHA-256 vanilla backup/restore manager, `fc3_coop.ini` configurator, and LAN/VPN IP detector.
-- `tests/` — Automated unit, PE export, engine prologue signature, 4 GB report tool, and 4-player native UDP relay tests.
+## Download & Play (No Python or .NET Needed)
+1. Download **`FC3_Campaign_Coop.exe`** from the [Latest Release](https://github.com/sockmilk1/FC3-Campaign-Coop/releases/latest).
+2. Close Far Cry 3, double-click **`FC3_Campaign_Coop.exe`**, and pick your Far Cry 3 folder (auto-detected if possible).
+3. Click **Install / Update** (backs up saves & executables, applies the 4 GB LAA crash fix, and installs the 32-bit native `dinput8.dll` while keeping vanilla game archives untouched).
+4. Choose **Host** (share your Radmin VPN / Tailscale / LAN IP) or **Join a friend** (enter the Host's IP), allow UDP port `47353`, and click **Launch Far Cry 3**.
+5. Future updates download and apply automatically via **Check for Updates → Download & Restart** (SHA-256 verified against `SHA256SUMS.txt`).
 
-## Building & Running Tests
+### In-Game Hotkeys
+| Key | Action |
+|---|---|
+| `F7` | Quick-save shared `campaign_save.json` & personal profile |
+| `F8` *(configurable)* | Vote to skip cutscene (keybind-only; requires **all** connected players to vote) |
+| `F9` | Guests: teleport beside Host |
+| `F10` | Write connection, slot, peer count & vote status to `bin\fc3_coop.log` |
+
+## Architecture
+- `native/fc3_campaign_coop/` — 32-bit x86 `dinput8.dll` proxy (vendored MinHook, zero external build dependencies):
+  - Verified DX9 (`FC3.dll`) & DX11 (`FC3_d3d11.dll`) `CTimer::Update` tick and direct live Dunia 2 Lua 5.1 VM runtime (`≤ 6` locals/fn).
+  - 4-player host-authoritative UDP transport (`CoopNet`, protocol v2, port `47353`): 60 Hz smooth remote interpolation, stance/sprint/dead state sync, consensus cutscene skip voting, 64-bit combat/death relay, shared WorldTime sync, and mid-game rejoin catch-up.
+  - Heap-free unhandled crash reporter (`bin\fc3_coop_crash.log` + `.dmp`) with 4 GB LAA diagnostics.
+- `tools/fc3_coop_gui.pyw`, `tools/fc3_setup.py`, `tools/fc3_updater.py` — All-in-one GUI, instant native installer/restorer, and GitHub Releases SHA-256 auto-updater.
+- `tools/build_exe.py` & `tools/publish_release.py` — One-command PyInstaller `.exe` packager and GitHub Release publisher.
+- `.github/workflows/release.yml` — Automated Windows CI build & release workflow on `v*` tags.
+
+## Building & Running All Tests
 ```powershell
 $cmake = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 & $cmake -S native\fc3_campaign_coop -B build\native_x86 -G "Visual Studio 17 2022" -A Win32
 & $cmake --build build\native_x86 --config Release
 
-python -m unittest tests.test_puppet_proof tests.test_bridge tests.test_report_tool tests.test_launcher_and_audit tests.test_engine_signatures
+.\build\native_x86\bin\Release\fc3_net_test.exe
+python tests\verify_native_dll.py build\native_x86\bin\Release\dinput8.dll
+python -m unittest discover -s tests -p "test_*.py" -v
+python tools\build_exe.py
 ```

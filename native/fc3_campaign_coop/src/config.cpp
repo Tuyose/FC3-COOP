@@ -47,7 +47,6 @@ Config load_config(const std::wstring& dll_dir) {
     std::wstring ini = dll_dir + L"\\fc3_coop.ini";
 
     cfg.enabled = GetPrivateProfileIntW(L"CampaignCoop", L"Enabled", 1, ini.c_str()) != 0;
-    cfg.legacy_fcxcoop_patches = GetPrivateProfileIntW(L"CampaignCoop", L"LegacyFcxCoopPatches", 0, ini.c_str()) != 0;
     cfg.is_host = GetPrivateProfileIntW(L"Network", L"IsHost", 1, ini.c_str()) != 0;
     cfg.loopback_mode = GetPrivateProfileIntW(L"Network", L"LoopbackMode", 0, ini.c_str()) != 0;
     cfg.debug_log = GetPrivateProfileIntW(L"General", L"DebugLog", 1, ini.c_str()) != 0;

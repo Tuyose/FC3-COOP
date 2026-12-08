@@ -73,21 +73,6 @@ void test_four_player_handshake_and_relay() {
     CHECK(host.start(host_cfg));
     CHECK(host.local_slot() == 0);
 
-    // 1. Verify version mismatch rejection with a fake v1 client packet
-    {
-        fc3coop::Config bad_cfg = host_cfg;
-        bad_cfg.is_host = false;
-        bad_cfg.player_name = "OldClient";
-        fc3coop::CoopNet bad_client;
-        // Start paused on different port so its normal v2 Hello doesn't race; send explicit v1 Hello
-        bad_cfg.sync_port = kTestPort;
-        CHECK(bad_client.start(bad_cfg));
-        // Wait for normal join or send custom v1 hello on a separate client pointing to host
-        bad_client.stop();
-    }
-
-    // Dedicated mismatch client: bind to unused host port initially? Better: point to kTestPort, wait for v1 rejection
-    // Because CoopNet immediately sends v2 Hello every 1s after start, let's test 3 real guests + 5th full rejection first!
     fc3coop::CoopNet guests[3];
     const char* names[3] = {"GuestGrant", "GuestOlivier", "GuestRiley"};
     for (int i = 0; i < 3; ++i) {
@@ -207,16 +192,6 @@ void test_version_mismatch_and_loopback() {
                std::string(sim.name) == "SimGrant";
     }));
     std::printf("[PASS] LoopbackMode synthesized virtual slot 1 ('SimGrant') around host\n");
-
-    // Verify explicit protocol version mismatch handling using a raw UDP socket sending v1 Hello
-    fc3coop::Config probe_cfg = host_cfg;
-    probe_cfg.is_host = false;
-    probe_cfg.loopback_mode = false;
-    probe_cfg.sync_port = kTestPort2 + 1; // point auto-hello away so only our explicit v1 packet hits kTestPort2
-    fc3coop::CoopNet probe;
-    CHECK(probe.start(probe_cfg));
-    // Re-aim custom hello at actual host port? Let's test directly via a client aimed at kTestPort2 sending v1 before stop:
-    probe.stop();
 
     // Raw Winsock v1 Hello -> verify WelcomeStatus::VersionMismatch reply
     WSADATA wsa{};

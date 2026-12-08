@@ -114,14 +114,22 @@ bool Director::consume_tether_request(TetherPayload& out) {
 
 void Director::save_personal_profile() const {
     std::lock_guard<std::mutex> lock(mtx_);
-    // Sanitize player name for per-player profile filename
+    // Sanitize player name for filename and escape for JSON
     std::wstring safe_name;
+    std::string json_name;
     for (char c : cfg_.player_name) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
             safe_name.push_back(static_cast<wchar_t>(c));
         }
+        if (c == '"' || c == '\\') {
+            json_name.push_back('\\');
+            json_name.push_back(c);
+        } else if (static_cast<unsigned char>(c) >= 0x20) {
+            json_name.push_back(c);
+        }
     }
     if (safe_name.empty()) safe_name = L"Player";
+    if (json_name.empty()) json_name = "Player";
 
     std::wstring profile_path = get_appdata_dir() + L"\\profile_" + safe_name + L".json";
     if (FILE* fp = _wfopen(profile_path.c_str(), L"w")) {
@@ -133,7 +141,7 @@ void Director::save_personal_profile() const {
                 "  \"last_mission_hash\": %u,\n"
                 "  \"shared_items_count\": %zu\n"
                 "}\n",
-                cfg_.player_name.c_str(),
+                json_name.c_str(),
                 profile_.money,
                 profile_.syringes,
                 profile_.last_mission_hash,
@@ -153,7 +161,7 @@ void Director::save_personal_profile() const {
                     "  \"has_host_pos\": %s,\n"
                     "  \"host_pos\": [%.3f, %.3f, %.3f, %.3f],\n"
                     "  \"completed_items\": [",
-                    cfg_.player_name.c_str(),
+                    json_name.c_str(),
                     profile_.last_mission_hash,
                     has_host_pos_ ? "true" : "false",
                     last_host_pos_.x, last_host_pos_.y, last_host_pos_.z, last_host_pos_.yaw);

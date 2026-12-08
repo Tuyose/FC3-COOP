@@ -37,7 +37,7 @@ target_compile_definitions(dinput8 PRIVATE
 
 if(MSVC)
     target_compile_options(dinput8 PRIVATE /W3 /MT /EHsc)
-    target_link_options(dinput8 PRIVATE /SAFESEH:NO)
+    target_link_options(dinput8 PRIVATE /SAFESEH:NO $<$<CONFIG:Release>:/LTCG>)
 endif()
 
 target_link_libraries(dinput8 PRIVATE
