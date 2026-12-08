@@ -475,6 +475,13 @@ function FC3Coop_SyncAnim(slot, p, ent)
             pcall(CAPI_Pawn.SetPMSValueBool, ent, "Sprint", spr);
         end;
     end;
+    local jmp = (math.floor(fl / 128) % 2 == 1);
+    if (jmp ~= p.jump) then
+        p.jump = jmp;
+        if (CAPI_Pawn.SetPMSValueBool ~= nil) then
+            pcall(CAPI_Pawn.SetPMSValueBool, ent, "Jump", jmp);
+        end;
+    end;
     local firing = (math.floor(fl / 16) % 2 == 1);
     if (firing and not p.firing and CAPI_Pawn.ShotWeapon ~= nil) then
         pcall(CAPI_Pawn.ShotWeapon, ent);
@@ -635,6 +642,18 @@ function FC3Coop_SyncVehicle(player)
     end;
 end;
 
+function FC3Coop_ApplyNpc()
+    local has, idStr, nx, ny, nz, nyaw = DoConsoleCommand("__coop:pop_npc");
+    if (not has or idStr == nil) then return; end;
+    idStr = tonumber(idStr);
+    if (idStr ~= nil and IsEntityValid(idStr) and CAPI_Entity.IsEntityLoaded(idStr)) then
+        pcall(CAPI_Entity.SetEntityPositionVec3, idStr, { nx, ny, nz });
+        if (nyaw ~= nil and CAPI_Entity.SetEntityAngle ~= nil) then
+            pcall(CAPI_Entity.SetEntityAngle, idStr, 2, nyaw);
+        end;
+    end;
+end;
+
 function FC3Coop_ApplyVehicle()
     local has, idStr, vx, vy, vz, vyaw = DoConsoleCommand("__coop:pop_vehicle");
     if (not has or idStr == nil) then return; end;
@@ -663,6 +682,7 @@ function FC3Coop_Tick()
     FC3Coop_DoWorldProgress();
     FC3Coop_DoEntitySpawns();
     FC3Coop_ApplyVehicle();
+    FC3Coop_ApplyNpc();
     if (GetLocalPlayerId == nil or CAPI_Entity == nil) then return; end;
     local player = GetLocalPlayerId();
     if (player == nil or player == GetInvalidEntityId() or not CAPI_Entity.IsEntityLoaded(player)) then
@@ -1257,6 +1277,24 @@ int EngineBridge::on_lua_console_command(void* L) {
             net_->publish_vehicle_state(vs);
             lua_push_bool(L, true);
             return 1;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "pop_npc") == 0 && net_ && fn_lua_pushstring_esi_) {
+        NpcEntryWire entry{};
+        if (!net_->is_host() && net_->consume_npc_entry(entry)) {
+            const uint64_t local_id = net_->entity_ids().to_local(entry.net_id);
+            char id_str[32] = {};
+            std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(local_id));
+            lua_push_bool(L, true);
+            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            lua_push_float(L, entry.pos[0]);
+            lua_push_float(L, entry.pos[1]);
+            lua_push_float(L, entry.pos[2]);
+            lua_push_float(L, entry.yaw);
+            return 6;
         }
         lua_push_bool(L, false);
         return 1;

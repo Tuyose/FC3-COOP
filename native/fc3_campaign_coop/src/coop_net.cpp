@@ -105,6 +105,7 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         has_pending_world_time_ = false;
         has_pending_vehicle_ = false;
         has_pending_npc_snapshot_ = false;
+        pending_npc_entries_.clear();
         has_host_world_time_ = false;
         has_host_mission_state_ = false;
         host_world_progress_.clear();
@@ -436,6 +437,14 @@ bool CoopNet::consume_npc_snapshot(NpcSnapshotPayload& out) {
     if (!has_pending_npc_snapshot_) return false;
     has_pending_npc_snapshot_ = false;
     out = pending_npc_snapshot_;
+    return true;
+}
+
+bool CoopNet::consume_npc_entry(NpcEntryWire& out) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (pending_npc_entries_.empty()) return false;
+    out = pending_npc_entries_.front();
+    pending_npc_entries_.erase(pending_npc_entries_.begin());
     return true;
 }
 
@@ -1222,6 +1231,9 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             std::lock_guard<std::mutex> lock(mtx_);
             pending_npc_snapshot_ = ns;
             has_pending_npc_snapshot_ = true;
+            for (uint8_t i = 0; i < ns.count && pending_npc_entries_.size() < 64; ++i) {
+                pending_npc_entries_.push_back(ns.entries[i]);
+            }
         } else if (ptype == PacketType::WorldTime && hdr.payload_len >= sizeof(WorldTimePayload)) {
             WorldTimePayload wt{};
             std::memcpy(&wt, payload, sizeof(wt));

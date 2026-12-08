@@ -109,6 +109,7 @@ public:
     bool consume_vehicle_state(VehicleStatePayload& out);
     void publish_npc_snapshot(const NpcSnapshotPayload& ns);
     bool consume_npc_snapshot(NpcSnapshotPayload& out);
+    bool consume_npc_entry(NpcEntryWire& out);
 
     // Reliable gameplay & session broadcasts
     void broadcast_tether(const TetherPayload& pos);
@@ -229,6 +230,7 @@ private:
     bool has_pending_vehicle_ = false;
     NpcSnapshotPayload pending_npc_snapshot_{};
     bool has_pending_npc_snapshot_ = false;
+    std::vector<NpcEntryWire> pending_npc_entries_;
 
     // Host-authoritative session state replayed reliably to mid-game joiners / rejoiners
     std::atomic<uint32_t> next_mission_event_id_{1};

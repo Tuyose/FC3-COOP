@@ -1,4 +1,4 @@
-# Far Cry 3 — Campaign Co-op 2.0 (`v2.0.0-rc1`)
+# Far Cry 3 — Campaign Co-op 2.0 (`v2.0.0-rc2`)
 
 Host-authoritative **Campaign Co-op 2.0** for the original **Far Cry 3** solo campaign (`fc3_main`, Patch 1.06, DX9 & DX11) — 2-player-first cooperative campaign architecture (wire-ready up to 4 players), packaged as a single self-updating Windows app.
 

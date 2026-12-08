@@ -1,5 +1,11 @@
 # Changelog — Far Cry 3 Campaign Co-op
 
+## v2.0.0-rc2 (Live DX11 Verified + NpcSnapshot Runtime Sync + PMS Jump/Sprint + Standalone .exe) — 2026-12-08
+- **Live DX11 (`farcry3_d3d11.exe` / `FC3_d3d11.dll`) Verified:** Booted live DX11 executable, verified all `FC3_d3d11.dll` hooks, completed Protocol v3 handshake + clean `Disconnect` (15 ms) with zero crashes.
+- **Host-Authoritative AI Snapshot Runtime Wiring (`coop_net.h/.cpp`, `engine_bridge.cpp`):** Added `consume_npc_entry`, `__coop:pop_npc`, and `FC3Coop_ApplyNpc()` on Guests.
+- **PMS Animation Polish (`engine_bridge.cpp`):** Added `PTF_JUMPING` -> `CAPI_Pawn.SetPMSValueBool(ent, "Jump", ...)` alongside `Sprint` and `ShotWeapon`.
+- **Standalone Release Executable:** Built `dist/FC3_Campaign_Coop.exe` + `dist/SHA256SUMS.txt` bundling `v2.0.0-rc2` `dinput8.dll` (`390,144` bytes) and GUI 2.0.
+
 ## v2.0.0-rc1 (Shared Vehicle Sync + NpcSnapshot Protocol + Cutscene End + Release Packaging) — 2026-12-08
 - **Shared Vehicle Sync (`protocol.h`, `coop_net.h/.cpp`, `engine_bridge.cpp`):**
   - Added `PacketType::VehicleState` (`VehicleStatePayload`), Host relay, and Lua `__coop:pub_vehicle` / `__coop:pop_vehicle` runtime hooks.
