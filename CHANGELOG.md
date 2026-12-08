@@ -1,5 +1,12 @@
 # Changelog — Far Cry 3 Campaign Co-op
 
+## v2.0.0-alpha.5 (Runtime EntitySpawn Binding + PMS Sprint/ShotWeapon Sync) — 2026-12-08
+- **End-to-End Runtime `EntitySpawn` Binding (`src/engine_bridge.cpp`, `src/coop_net.h/.cpp`):**
+  - Wired `__coop:pop_entity_spawn` and `FC3Coop_DoEntitySpawns()` so dynamically spawned entities sent reliably by Host are instantiated on Guests via `SpawnEntityFromArchetype` and bound in `EntityIdMapper` (`__coop:bind_entity`).
+- **Remote Animation & Gunfire Sync (`src/engine_bridge.cpp`):**
+  - Added `__coop:peer_anim:<slot>` and `FC3Coop_SyncAnim` driving `CAPI_Pawn.SetPMSValueBool(ent, "Sprint", ...)` on sprint transitions and `CAPI_Pawn.ShotWeapon(ent)` on `PTF_FIRING` transitions (all `pcall`-guarded, `<= 6` locals).
+- **Documentation:** Added `docs/TESTING.md` and `docs/KNOWN_LIMITATIONS.md`; bumped `APP_VERSION` to `2.0.0-alpha.5`.
+
 ## v2.0.0-alpha.3 (Phase 2b/5 Vehicle & Cutscene Sync + 78-Mission Matrix + GUI 2.0) — 2026-12-08
 - **Vehicle & Cutscene Lifecycle Sync (`src/engine_bridge.cpp`):**
   - Added `CAPI_Pawn.GetPawnVehicle` detection in `FC3Coop_PublishLocal` (`PTF_IN_VEHICLE`).

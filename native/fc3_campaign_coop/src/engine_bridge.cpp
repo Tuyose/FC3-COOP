@@ -258,8 +258,9 @@ struct LuaCallS {
 };
 
 // Embedded self-contained Lua runtime injected directly into the live game lua_State*
-// from CTimer::Update — every function stays <= 6 locals to respect Dunia 2 Lua 5.1's register cap!
-const char* const kCoopBootstrapLua = R"LUA(
+// from CTimer::Update — split across two chunks to stay well under MSVC's 16 KB literal limit,
+// and every function stays <= 6 locals to respect Dunia 2 Lua 5.1's register cap!
+const char* const kCoopBootstrapLua1 = R"LUA(
 FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false, evHooked = false, msHooked = false, fireTicks = 0, deadApplied = {} };
 
 FC3CoopRT.archetypes = {
@@ -460,6 +461,26 @@ function FC3Coop_SyncStance(p, ent, stance)
     end;
 end;
 
+)LUA";
+
+const char* const kCoopBootstrapLua2 = R"LUA(
+function FC3Coop_SyncAnim(slot, p, ent)
+    local fl, spd = DoConsoleCommand("__coop:peer_anim:" .. slot);
+    if (fl == nil or CAPI_Pawn == nil) then return; end;
+    local spr = (spd ~= nil and spd > 4.2);
+    if (spr ~= p.sprint) then
+        p.sprint = spr;
+        if (CAPI_Pawn.SetPMSValueBool ~= nil) then
+            pcall(CAPI_Pawn.SetPMSValueBool, ent, "Sprint", spr);
+        end;
+    end;
+    local firing = (math.floor(fl / 16) % 2 == 1);
+    if (firing and not p.firing and CAPI_Pawn.ShotWeapon ~= nil) then
+        pcall(CAPI_Pawn.ShotWeapon, ent);
+    end;
+    p.firing = firing;
+end;
+
 function FC3Coop_SyncPeer(slot, p, pos, yaw, stance)
     local ent = p.entity;
     local valid = ent ~= nil and IsEntityValid(ent);
@@ -469,6 +490,7 @@ function FC3Coop_SyncPeer(slot, p, pos, yaw, stance)
         CAPI_Entity.SetEntityPositionVec3(ent, FC3Coop_StepPos(p, ent, pos));
         FC3Coop_StepYaw(p, ent, yaw);
         FC3Coop_SyncStance(p, ent, stance);
+        FC3Coop_SyncAnim(slot, p, ent);
     elseif (ent ~= nil) then
         p.unloaded = p.unloaded + 1;
         if (p.unloaded >= 150) then
@@ -590,6 +612,20 @@ function FC3Coop_DoWorldProgress()
     FC3Coop_Log("Applied WorldProgress kind=" .. tostring(kind) .. " ent=" .. tostring(idStr));
 end;
 
+function FC3Coop_BindSpawn(netStr, arch, x, y, z)
+    local ok, ent = pcall(SpawnEntityFromArchetype, arch, x, y, z, 0, 0, 0);
+    if (ok and ent ~= nil and ent ~= GetInvalidEntityId()) then
+        DoConsoleCommand("__coop:bind_entity:" .. netStr .. ":" .. tostring(ent));
+        FC3Coop_Log("Spawned & bound dynamic net_id=" .. netStr .. " -> " .. tostring(ent));
+    end;
+end;
+
+function FC3Coop_DoEntitySpawns()
+    local has, netStr, arch, x, y, z = DoConsoleCommand("__coop:pop_entity_spawn");
+    if (not has or netStr == nil or arch == nil or SpawnEntityFromArchetype == nil) then return; end;
+    FC3Coop_BindSpawn(netStr, arch, x, y, z);
+end;
+
 function FC3Coop_Tick()
     local s = FC3CoopRT;
     s.ticks = s.ticks + 1;
@@ -598,6 +634,7 @@ function FC3Coop_Tick()
     FC3Coop_DoCutsceneSkip();
     FC3Coop_DoMissions();
     FC3Coop_DoWorldProgress();
+    FC3Coop_DoEntitySpawns();
     if (GetLocalPlayerId == nil or CAPI_Entity == nil) then return; end;
     local player = GetLocalPlayerId();
     if (player == nil or player == GetInvalidEntityId() or not CAPI_Entity.IsEntityLoaded(player)) then
@@ -993,7 +1030,11 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
                 cached_tick_gc_ = nullptr;
                 cached_tick_tt_ = 0;
                 int rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
-                                            kCoopBootstrapLua, "@fc3coop_init", err_buf, sizeof(err_buf));
+                                            kCoopBootstrapLua1, "@fc3coop_init1", err_buf, sizeof(err_buf));
+                if (rc == 0) {
+                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                                            kCoopBootstrapLua2, "@fc3coop_init2", err_buf, sizeof(err_buf));
+                }
                 if (rc == 0) {
                     last_lua_state_ = L;
                     log_msg("[LuaExec] Bootstrapped v2.0 Lua runtime on L=0x%08X (direct_tick=%d)",
@@ -1257,6 +1298,41 @@ int EngineBridge::on_lua_console_command(void* L) {
         lua_push_float(L, nm.packet_loss_pct);
         lua_push_float(L, static_cast<float>(nm.retransmits));
         return 4;
+    }
+
+    if (std::strcmp(sub, "pop_entity_spawn") == 0 && net_ && fn_lua_pushstring_esi_) {
+        EntitySpawnPayload sp{};
+        if (!net_->is_host() && net_->consume_entity_spawn(sp)) {
+            char id_str[32] = {};
+            std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(sp.net_id));
+            sp.archetype[sizeof(sp.archetype) - 1] = '\0';
+            lua_push_bool(L, true);
+            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, sp.archetype);
+            lua_push_float(L, sp.pos[0]);
+            lua_push_float(L, sp.pos[1]);
+            lua_push_float(L, sp.pos[2]);
+            lua_push_float(L, sp.yaw);
+            return 7;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "peer_anim:", 10) == 0) {
+        const int slot = std::atoi(sub + 10);
+        const uint64_t now = GetTickCount64();
+        const bool local_self = net_ && (static_cast<int>(net_->local_slot()) == slot);
+        InterpolatedPlayerState interp{};
+        const bool ok = net_ && !local_self && slot >= 0 && slot < static_cast<int>(MAX_COOP_PLAYERS) &&
+                        net_->sample_interpolated_player(static_cast<uint8_t>(slot), now, interp) &&
+                        interp.valid;
+        if (!ok) {
+            return 0;
+        }
+        lua_push_float(L, static_cast<float>(interp.flags));
+        lua_push_float(L, interp.horiz_speed);
+        return 2;
     }
 
     if (std::strncmp(sub, "peer_pos:", 9) == 0) {
