@@ -102,8 +102,9 @@ bool CoopNet::start(const Config& cfg, uint16_t client_bind_port) {
         pending_spawns_.clear();
         pending_missions_.clear();
         pending_world_progress_.clear();
+        pending_world_entities_.clear();
         has_pending_world_time_ = false;
-        has_pending_vehicle_ = false;
+        pending_vehicles_.clear();
         has_pending_npc_snapshot_ = false;
         pending_npc_entries_.clear();
         has_host_world_time_ = false;
@@ -419,9 +420,9 @@ void CoopNet::publish_vehicle_state(const VehicleStatePayload& vs) {
 
 bool CoopNet::consume_vehicle_state(VehicleStatePayload& out) {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (!has_pending_vehicle_) return false;
-    has_pending_vehicle_ = false;
-    out = pending_vehicle_;
+    if (pending_vehicles_.empty()) return false;
+    out = pending_vehicles_.front();
+    pending_vehicles_.erase(pending_vehicles_.begin());
     return true;
 }
 
@@ -501,6 +502,18 @@ bool CoopNet::consume_world_progress(WorldProgressPayload& out) {
     if (pending_world_progress_.empty()) return false;
     out = pending_world_progress_.front();
     pending_world_progress_.erase(pending_world_progress_.begin());
+    return true;
+}
+
+void CoopNet::broadcast_world_entity_state(const WorldEntityStatePayload& we) {
+    send_reliable_to_all(PacketType::WorldEntityState, &we, sizeof(we));
+}
+
+bool CoopNet::consume_world_entity_state(WorldEntityStatePayload& out) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (pending_world_entities_.empty()) return false;
+    out = pending_world_entities_.front();
+    pending_world_entities_.erase(pending_world_entities_.begin());
     return true;
 }
 
@@ -1009,14 +1022,37 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             std::memcpy(&vs, payload, sizeof(vs));
             {
                 std::lock_guard<std::mutex> lock(mtx_);
-                pending_vehicle_ = vs;
-                has_pending_vehicle_ = true;
+                bool updated = false;
+                for (auto& e : pending_vehicles_) {
+                    if (e.vehicle_net_id == vs.vehicle_net_id) { e = vs; updated = true; break; }
+                }
+                if (!updated && pending_vehicles_.size() < 16) {
+                    pending_vehicles_.push_back(vs);
+                }
                 for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
                     if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
                         replies.push_back(build_datagram_locked(
                             peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
                             COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
                             PacketType::VehicleState, PKT_FLAG_NONE, 0, &vs, sizeof(vs), now));
+                    }
+                }
+            }
+            send_datagrams(replies);
+        } else if (ptype == PacketType::WorldEntityState && hdr.payload_len >= sizeof(WorldEntityStatePayload)) {
+            WorldEntityStatePayload we{};
+            std::memcpy(&we, payload, sizeof(we));
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (pending_world_entities_.size() < 64) {
+                    pending_world_entities_.push_back(we);
+                }
+                for (size_t i = 1; i < MAX_COOP_PLAYERS; ++i) {
+                    if (static_cast<int>(i) != sender_slot && peers_[i].active && peers_[i].addr_ipv4 != 0) {
+                        replies.push_back(build_datagram_locked(
+                            peers_[i].addr_ipv4, peers_[i].port, &peer_channels_[i],
+                            COOP_PROTO_VER, static_cast<uint8_t>(sender_slot),
+                            PacketType::WorldEntityState, PKT_FLAG_RELIABLE, 0, &we, sizeof(we), now));
                     }
                 }
             }
@@ -1217,8 +1253,20 @@ void CoopNet::handle_packet(uint32_t from_ip, uint16_t from_port, const uint8_t*
             VehicleStatePayload vs{};
             std::memcpy(&vs, payload, sizeof(vs));
             std::lock_guard<std::mutex> lock(mtx_);
-            pending_vehicle_ = vs;
-            has_pending_vehicle_ = true;
+            bool updated = false;
+            for (auto& e : pending_vehicles_) {
+                if (e.vehicle_net_id == vs.vehicle_net_id) { e = vs; updated = true; break; }
+            }
+            if (!updated && pending_vehicles_.size() < 16) {
+                pending_vehicles_.push_back(vs);
+            }
+        } else if (ptype == PacketType::WorldEntityState && hdr.payload_len >= sizeof(WorldEntityStatePayload)) {
+            WorldEntityStatePayload we{};
+            std::memcpy(&we, payload, sizeof(we));
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (pending_world_entities_.size() < 64) {
+                pending_world_entities_.push_back(we);
+            }
         } else if (ptype == PacketType::NpcSnapshot && hdr.payload_len >= sizeof(uint8_t)) {
             NpcSnapshotPayload ns{};
             ns.count = payload[0];

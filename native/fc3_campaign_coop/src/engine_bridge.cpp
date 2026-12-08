@@ -261,7 +261,7 @@ struct LuaCallS {
 // from CTimer::Update — split across two chunks to stay well under MSVC's 16 KB literal limit,
 // and every function stays <= 6 locals to respect Dunia 2 Lua 5.1's register cap!
 const char* const kCoopBootstrapLua1 = R"LUA(
-FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false, evHooked = false, msHooked = false, fireTicks = 0, deadApplied = {} };
+FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false, evHooked = false, msHooked = false, fireTicks = 0, deadApplied = {}, nearVehs = {}, nearNpcs = {}, nearDoors = {}, doorYaw = {}, netMap = {}, driverVeh = {}, vehIdx = 1, scanLogged = false };
 
 FC3CoopRT.archetypes = {
     [0] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
@@ -326,7 +326,12 @@ function FC3Coop_HookCombatEvents(player)
             DoConsoleCommand("__coop:report_kill:" .. idStr);
         end,
         OnShoot = function(self, ev, wielder, name, cls, ammo)
-            FC3CoopRT.fireTicks = 4;
+            FC3CoopRT.fireTicks = 6;
+        end,
+        OnAlarm = function(self, ev, user, alarmId)
+            if (alarmId == nil) then return; end;
+            local st = (CAPI_Entity ~= nil and CAPI_Entity.GetAlarmState ~= nil) and CAPI_Entity.GetAlarmState(alarmId) or 1;
+            DoConsoleCommand("__coop:pub_world_ent:2:" .. tostring(alarmId) .. ":" .. tostring(st) .. ":0:0:0:0:0:0");
         end,
     };
     pcall(egm.RegisterScriptEvent, egm, player, "Die", FC3CoopRT.ev, "OnDie");
@@ -334,6 +339,11 @@ function FC3Coop_HookCombatEvents(player)
     if (CScriptCallbackSystem_GetInstance ~= nil) then
         local ok2, scs = pcall(CScriptCallbackSystem_GetInstance);
         if (ok2 and scs ~= nil) then
+            pcall(scs.RegisterGenericCallback, scs, FC3CoopRT.ev, "OnDie", "Die");
+            pcall(scs.RegisterGenericCallback, scs, FC3CoopRT.ev, "OnAlarm", "Alarm_Activated");
+            pcall(scs.RegisterGenericCallback, scs, FC3CoopRT.ev, "OnAlarm", "Alarm_Deactivated");
+            pcall(scs.RegisterGenericCallback, scs, FC3CoopRT.ev, "OnAlarm", "Alarm_Disabled");
+            pcall(scs.RegisterGenericCallback, scs, FC3CoopRT.ev, "OnAlarm", "Alarm_Destroyed");
             FC3CoopRT.wp = {
                 OnTower = function(self, id)
                     if (id ~= nil) then DoConsoleCommand("__coop:world_progress:2:" .. tostring(id)); end;
@@ -346,7 +356,7 @@ function FC3Coop_HookCombatEvents(player)
             pcall(scs.RegisterEventCallback, scs, player, FC3CoopRT.wp, "OnCollect", "CCollectibleCollectedEvent");
         end;
     end;
-    FC3Coop_Log("Registered live combat & world-progress listeners (Die, Shoot, RadioTower, Collectible)");
+    FC3Coop_Log("Registered global combat, alarm & world-progress listeners (Die, Shoot, Alarm, Tower, Collectible)");
 end;
 
 function FC3Coop_DoCutsceneSkip()
@@ -465,8 +475,74 @@ end;
 )LUA";
 
 const char* const kCoopBootstrapLua2 = R"LUA(
+function FC3Coop_EquipPeer(p, ent)
+    if (p.armed or CAPI_Pawn == nil) then return; end;
+    p.armed = true;
+    local wep = (CAPI_Pawn.GetEquippedWeaponEntityID ~= nil) and CAPI_Pawn.GetEquippedWeaponEntityID(ent) or nil;
+    if (wep == nil or wep == GetInvalidEntityId()) then
+        if (CAPI_Pawn.SpawnWeapon ~= nil) then
+            local ok, nw = pcall(CAPI_Pawn.SpawnWeapon, ent, "weapons:FC3/AK74M");
+            if (ok and nw ~= nil and nw ~= GetInvalidEntityId()) then
+                pcall(CAPI_Pawn.AddWeapon, ent, nw);
+                wep = nw;
+            end;
+        end;
+    end;
+    if (CAPI_Pawn.DrawWeapon ~= nil) then
+        pcall(CAPI_Pawn.DrawWeapon, ent, "", "assault", "", true);
+    end;
+    p.wep = wep;
+end;
+
+function FC3Coop_SyncSeat(slot, p, ent, inVeh)
+    local veh = FC3CoopRT.driverVeh[slot];
+    if (inVeh and veh ~= nil and IsEntityValid(veh) and CAPI_Vehicle ~= nil) then
+        if (p.seatVeh ~= veh) then
+            p.seatVeh = veh;
+            pcall(CAPI_Vehicle.VehicleUseTakeSeat, veh, ent, -1, true, false, true, true, true);
+        end;
+        return true;
+    elseif (p.seatVeh ~= nil and CAPI_Vehicle ~= nil) then
+        if (IsEntityValid(p.seatVeh)) then
+            pcall(CAPI_Vehicle.VehicleUseExit, p.seatVeh, ent);
+        end;
+        p.seatVeh = nil;
+    end;
+    return false;
+end;
+
 function FC3Coop_SyncAnim(slot, p, ent)
-    -- Kept lightweight and crash-safe; stance is synced via FC3Coop_SyncStance
+    if (CAPI_Pawn == nil) then return false; end;
+    FC3Coop_EquipPeer(p, ent);
+    local fl, spd = DoConsoleCommand("__coop:peer_anim:" .. slot);
+    if (fl == nil) then return false; end;
+    local inVeh = (math.floor(fl / 32) % 2) == 1;
+    if (FC3Coop_SyncSeat(slot, p, ent, inVeh)) then return true; end;
+    local firing = (math.floor(fl / 16) % 2) == 1;
+    local sprint = (math.floor(fl / 4) % 2) == 1;
+    if (SetLocomotionType ~= nil and p.lastSprint ~= sprint) then
+        p.lastSprint = sprint;
+        pcall(SetLocomotionType, ent, sprint and 2 or 0);
+    end;
+    if (CAPI_Pawn.SetPMSValueFloat ~= nil and spd ~= nil) then
+        pcall(CAPI_Pawn.SetPMSValueFloat, ent, "Speed", spd);
+    end;
+    if (firing) then
+        if (FC3CoopRT.ticks % 3 == 0 and CAPI_Pawn.ShotWeapon ~= nil) then
+            pcall(CAPI_Pawn.ShotWeapon, ent);
+        end;
+        if (not p.shooting and CAPI_Weapon ~= nil and p.wep ~= nil and IsEntityValid(p.wep)) then
+            p.shooting = true;
+            pcall(CAPI_Weapon.ForceFullAmmoInClip, p.wep);
+            pcall(CAPI_Weapon.StartShooting, p.wep);
+        end;
+    elseif (p.shooting) then
+        p.shooting = false;
+        if (CAPI_Weapon ~= nil and p.wep ~= nil and IsEntityValid(p.wep)) then
+            pcall(CAPI_Weapon.StopShooting, p.wep);
+        end;
+    end;
+    return false;
 end;
 
 function FC3Coop_SyncPeer(slot, p, pos, yaw, stance)
@@ -475,15 +551,17 @@ function FC3Coop_SyncPeer(slot, p, pos, yaw, stance)
     if (valid and CAPI_Entity.IsEntityLoaded(ent)) then
         p.unloaded = 0;
         FC3Coop_AcquirePeer(slot, p, ent);
-        CAPI_Entity.SetEntityPositionVec3(ent, FC3Coop_StepPos(p, ent, pos));
-        FC3Coop_StepYaw(p, ent, yaw);
-        FC3Coop_SyncStance(p, ent, stance);
-        FC3Coop_SyncAnim(slot, p, ent);
+        local seated = FC3Coop_SyncAnim(slot, p, ent);
+        if (not seated) then
+            CAPI_Entity.SetEntityPositionVec3(ent, FC3Coop_StepPos(p, ent, pos));
+            FC3Coop_StepYaw(p, ent, yaw);
+            FC3Coop_SyncStance(p, ent, stance);
+        end;
     elseif (ent ~= nil) then
         p.unloaded = p.unloaded + 1;
         if (p.unloaded >= 150) then
             if (valid) then pcall(CAPI_Entity.RemoveEntity, ent); end;
-            p.entity, p.unloaded, p.cx, p.yaw = nil, 0, nil, nil;
+            p.entity, p.unloaded, p.cx, p.yaw, p.armed, p.seatVeh = nil, 0, nil, nil, false, nil;
             FC3Coop_Log("Slot " .. slot .. " body unloaded for 5s; respawning");
         end;
     end;
@@ -599,50 +677,224 @@ function FC3Coop_DoWorldProgress()
     end;
     FC3Coop_Log("Applied WorldProgress kind=" .. tostring(kind) .. " ent=" .. tostring(idStr));
 end;
+)LUA";
+
+const char* const kCoopBootstrapLua3 = R"LUA(
+function FC3Coop_IsPeerBody(e)
+    for _, p in pairs(FC3CoopRT.peers) do
+        if (p.entity == e) then return true; end;
+    end;
+    return false;
+end;
+
+function FC3Coop_ClassifyEnt(player, e)
+    local s = FC3CoopRT;
+    if (e == player or FC3Coop_IsPeerBody(e) or not IsEntityValid(e) or not CAPI_Entity.IsEntityLoaded(e)) then return; end;
+    local d = (GetDistance3D ~= nil) and GetDistance3D(player, e) or 0;
+    if (d < 0 or d > 65.0) then return; end;
+    local t = CAPI_Entity.GetEntityIdType(e);
+    if (t == 2 and #s.nearVehs < 8) then
+        s.nearVehs[#s.nearVehs + 1] = e;
+    elseif ((t == 3 or t == 4) and #s.nearNpcs < 16) then
+        s.nearNpcs[#s.nearNpcs + 1] = e;
+    elseif (t == 0 and #s.nearDoors < 16 and CAPI_Entity.GetName ~= nil) then
+        if (string.find(string.lower(tostring(CAPI_Entity.GetName(e) or "")), "door", 1, true) ~= nil) then
+            s.nearDoors[#s.nearDoors + 1] = e;
+        end;
+    end;
+end;
+
+function FC3Coop_ScanWorld(player)
+    local s = FC3CoopRT;
+    if (s.ticks % 120 ~= 10 or GetEntitiesStartsWith == nil or CAPI_Entity.GetEntityIdType == nil) then return; end;
+    local ok, all = pcall(GetEntitiesStartsWith, "");
+    if (not ok or type(all) ~= "table") then return; end;
+    s.nearVehs, s.nearNpcs, s.nearDoors = {}, {}, {};
+    for i = 1, #all do
+        FC3Coop_ClassifyEnt(player, all[i]);
+    end;
+    if (not s.scanLogged) then
+        s.scanLogged = true;
+        FC3Coop_Log("World scanner active: " .. #s.nearVehs .. " vehicles, " .. #s.nearNpcs .. " NPCs, " .. #s.nearDoors .. " doors within 65m");
+    end;
+end;
+
+function FC3Coop_EntDist2(e, x, y, z)
+    local dx = (CAPI_Entity.GetEntityPosition(e, 0) or 0) - x;
+    local dy = (CAPI_Entity.GetEntityPosition(e, 1) or 0) - y;
+    local dz = (CAPI_Entity.GetEntityPosition(e, 2) or 0) - z;
+    return dx * dx + dy * dy + dz * dz;
+end;
+
+function FC3Coop_ResolveEnt(idNum, list, x, y, z, maxD2)
+    if (idNum ~= nil and IsEntityValid(idNum) and CAPI_Entity.IsEntityLoaded(idNum)) then return idNum; end;
+    local mapped = (idNum ~= nil) and FC3CoopRT.netMap[idNum] or nil;
+    if (mapped ~= nil and IsEntityValid(mapped) and CAPI_Entity.IsEntityLoaded(mapped)) then return mapped; end;
+    local best, bestD2 = nil, maxD2;
+    for i = 1, #list do
+        local e = list[i];
+        if (IsEntityValid(e) and CAPI_Entity.IsEntityLoaded(e)) then
+            local d2 = FC3Coop_EntDist2(e, x, y, z);
+            if (d2 < bestD2) then best, bestD2 = e, d2; end;
+        end;
+    end;
+    if (best ~= nil and idNum ~= nil) then FC3CoopRT.netMap[idNum] = best; end;
+    return best;
+end;
+
+function FC3Coop_PubVehOne(veh, drvSlot)
+    local vx = CAPI_Entity.GetEntityPosition(veh, 0);
+    if (vx == nil) then return; end;
+    local msg = "__coop:pub_vehicle:" .. tostring(veh) .. ":" .. vx .. ":" .. (CAPI_Entity.GetEntityPosition(veh, 1) or 0) .. ":" .. (CAPI_Entity.GetEntityPosition(veh, 2) or 0);
+    msg = msg .. ":" .. (CAPI_Entity.GetEntityAngle(veh, 0) or 0) .. ":" .. (CAPI_Entity.GetEntityAngle(veh, 1) or 0) .. ":" .. (CAPI_Entity.GetEntityAngle(veh, 2) or 0) .. ":" .. drvSlot;
+    DoConsoleCommand(msg);
+end;
+
+function FC3Coop_SyncVehicle(player)
+    local s = FC3CoopRT;
+    if (s.ticks % 2 ~= 0) then return; end;
+    local myVeh = nil;
+    if (CAPI_Pawn ~= nil and CAPI_Pawn.GetPawnVehicle ~= nil) then
+        local ok, veh = pcall(CAPI_Pawn.GetPawnVehicle, player);
+        if (ok and veh ~= nil and veh ~= GetInvalidEntityId() and IsEntityValid(veh)) then
+            myVeh = veh;
+            FC3Coop_PubVehOne(veh, s.localSlot or 0);
+        end;
+    end;
+    if (s.isHost and s.ticks % 6 == 0 and #s.nearVehs > 0) then
+        local idx = ((s.vehIdx - 1) % #s.nearVehs) + 1;
+        s.vehIdx = idx + 1;
+        local nv = s.nearVehs[idx];
+        if (nv ~= nil and nv ~= myVeh and IsEntityValid(nv) and CAPI_Entity.IsEntityLoaded(nv)) then
+            FC3Coop_PubVehOne(nv, 255);
+        end;
+    end;
+end;
+
+function FC3Coop_PubNpcOne(e)
+    if (not IsEntityValid(e) or not CAPI_Entity.IsEntityLoaded(e)) then return; end;
+    local nx = CAPI_Entity.GetEntityPosition(e, 0);
+    if (nx == nil) then return; end;
+    local alive = (CAPI_Pawn ~= nil and CAPI_Pawn.IsPawnDead ~= nil and CAPI_Pawn.IsPawnDead(e)) and 0 or 1;
+    DoConsoleCommand("__coop:pub_npc:" .. tostring(e) .. ":" .. nx .. ":" .. (CAPI_Entity.GetEntityPosition(e, 1) or 0) .. ":" .. (CAPI_Entity.GetEntityPosition(e, 2) or 0) .. ":" .. (CAPI_Entity.GetEntityAngle(e, 2) or 0) .. ":" .. alive);
+end;
+
+function FC3Coop_PubNpcs()
+    local s = FC3CoopRT;
+    if (not s.isHost or s.ticks % 6 ~= 2 or #s.nearNpcs == 0) then return; end;
+    for i = 1, #s.nearNpcs do
+        FC3Coop_PubNpcOne(s.nearNpcs[i]);
+    end;
+    DoConsoleCommand("__coop:flush_npcs");
+end;
+
+function FC3Coop_PubDoorOne(d)
+    if (not IsEntityValid(d) or not CAPI_Entity.IsEntityLoaded(d)) then return; end;
+    local yaw = CAPI_Entity.GetEntityAngle(d, 2) or 0;
+    local prev = FC3CoopRT.doorYaw[d];
+    if (prev == nil) then
+        FC3CoopRT.doorYaw[d] = yaw;
+    elseif (math.abs(yaw - prev) > 4.0) then
+        FC3CoopRT.doorYaw[d] = yaw;
+        local msg = "__coop:pub_world_ent:1:" .. tostring(d) .. ":1:" .. (CAPI_Entity.GetEntityPosition(d, 0) or 0) .. ":" .. (CAPI_Entity.GetEntityPosition(d, 1) or 0) .. ":" .. (CAPI_Entity.GetEntityPosition(d, 2) or 0);
+        DoConsoleCommand(msg .. ":" .. (CAPI_Entity.GetEntityAngle(d, 0) or 0) .. ":" .. (CAPI_Entity.GetEntityAngle(d, 1) or 0) .. ":" .. yaw);
+    end;
+end;
+
+function FC3Coop_PubDoors()
+    local s = FC3CoopRT;
+    if (not s.isHost or s.ticks % 6 ~= 4 or #s.nearDoors == 0) then return; end;
+    for i = 1, #s.nearDoors do
+        FC3Coop_PubDoorOne(s.nearDoors[i]);
+    end;
+end;
+
+function FC3Coop_ApplyNpcOne(player)
+    local has, idStr, nx, ny, nz, nyaw = DoConsoleCommand("__coop:pop_npc");
+    if (not has or idStr == nil) then return false; end;
+    local ent = FC3Coop_ResolveEnt(tonumber(idStr), FC3CoopRT.nearNpcs, nx, ny, nz, 64.0);
+    if (ent ~= nil and ent ~= player) then
+        local alive = DoConsoleCommand("__coop:pop_npc_alive");
+        if (not alive) then
+            if (CAPI_Pawn ~= nil and CAPI_Pawn.IsPawnDead ~= nil and not CAPI_Pawn.IsPawnDead(ent)) then
+                pcall(CAPI_Pawn.DamagePawn, ent, player, 100000);
+            end;
+        else
+            local dx = nx - (CAPI_Entity.GetEntityPosition(ent, 0) or nx);
+            local dy = ny - (CAPI_Entity.GetEntityPosition(ent, 1) or ny);
+            if (dx * dx + dy * dy > 0.12) then
+                pcall(CAPI_Entity.SetEntityPositionVec3, ent, { nx - dx * 0.55, ny - dy * 0.55, nz });
+            end;
+            if (nyaw ~= nil and CAPI_Entity.SetEntityAngle ~= nil) then
+                pcall(CAPI_Entity.SetEntityAngle, ent, 2, nyaw);
+            end;
+        end;
+    end;
+    return true;
+end;
+
+function FC3Coop_ApplyNpc(player)
+    for i = 1, 16 do
+        if (not FC3Coop_ApplyNpcOne(player)) then return; end;
+    end;
+end;
+
+function FC3Coop_ApplyVehOne(myVeh)
+    local has, idStr, vx, vy, vz = DoConsoleCommand("__coop:pop_vehicle");
+    if (not has or idStr == nil) then return false; end;
+    local vp, vr, vyaw, drv = DoConsoleCommand("__coop:pop_vehicle_rot");
+    local ent = FC3Coop_ResolveEnt(tonumber(idStr), FC3CoopRT.nearVehs, vx, vy, vz, 256.0);
+    if (ent ~= nil) then
+        if (drv ~= nil and drv < 4) then FC3CoopRT.driverVeh[drv] = ent; end;
+        if (ent ~= myVeh) then
+            pcall(CAPI_Entity.SetEntityPositionVec3, ent, { vx, vy, vz });
+            if (CAPI_Entity.SetEntityAngles ~= nil) then
+                pcall(CAPI_Entity.SetEntityAngles, ent, { vp or 0, vr or 0, vyaw or 0 });
+            elseif (CAPI_Entity.SetEntityAngle ~= nil) then
+                pcall(CAPI_Entity.SetEntityAngle, ent, 2, vyaw or 0);
+            end;
+        end;
+    end;
+    return true;
+end;
+
+function FC3Coop_ApplyVehicle(player)
+    local myVeh = (CAPI_Pawn ~= nil and CAPI_Pawn.GetPawnVehicle ~= nil) and CAPI_Pawn.GetPawnVehicle(player) or nil;
+    for i = 1, 8 do
+        if (not FC3Coop_ApplyVehOne(myVeh)) then return; end;
+    end;
+end;
+
+function FC3Coop_ApplyWorldOne()
+    local has, kind, idStr, st = DoConsoleCommand("__coop:pop_world_ent");
+    if (not has or idStr == nil) then return false; end;
+    local x, y, z, dp, dr, dyaw = DoConsoleCommand("__coop:pop_world_ent_xform");
+    if (kind == 2 and SetAlarmState ~= nil) then
+        local ent = tonumber(idStr);
+        if (ent ~= nil and IsEntityValid(ent)) then pcall(SetAlarmState, ent, st); end;
+    elseif (kind == 1) then
+        local ent = FC3Coop_ResolveEnt(tonumber(idStr), FC3CoopRT.nearDoors, x or 0, y or 0, z or 0, 12.25);
+        if (ent ~= nil and CAPI_Entity.SetEntityAngles ~= nil) then
+            pcall(CAPI_Entity.SetEntityAngles, ent, { dp or 0, dr or 0, dyaw or 0 });
+        end;
+    elseif (kind == 3 and CAPI_Entity.SendForceState ~= nil) then
+        local ent = tonumber(idStr);
+        if (ent ~= nil and IsEntityValid(ent)) then pcall(CAPI_Entity.SendForceState, ent, st); end;
+    end;
+    return true;
+end;
+
+function FC3Coop_ApplyWorldEnt()
+    for i = 1, 8 do
+        if (not FC3Coop_ApplyWorldOne()) then return; end;
+    end;
+end;
 
 function FC3Coop_BindSpawn(netStr, arch, x, y, z)
     local ok, ent = pcall(SpawnEntityFromArchetype, arch, x, y, z, 0, 0, 0);
     if (ok and ent ~= nil and ent ~= GetInvalidEntityId()) then
         DoConsoleCommand("__coop:bind_entity:" .. netStr .. ":" .. tostring(ent));
         FC3Coop_Log("Spawned & bound dynamic net_id=" .. netStr .. " -> " .. tostring(ent));
-    end;
-end;
-
-function FC3Coop_SyncVehicle(player)
-    if (FC3CoopRT.ticks % 2 ~= 0 or CAPI_Pawn == nil or CAPI_Pawn.GetPawnVehicle == nil) then return; end;
-    local ok, veh = pcall(CAPI_Pawn.GetPawnVehicle, player);
-    if (ok and veh ~= nil and veh ~= GetInvalidEntityId() and IsEntityValid(veh)) then
-        local vx = CAPI_Entity.GetEntityPosition(veh, 0);
-        local vy = CAPI_Entity.GetEntityPosition(veh, 1);
-        local vz = CAPI_Entity.GetEntityPosition(veh, 2);
-        local vyaw = CAPI_Entity.GetEntityAngle(veh, 2) or 0;
-        if (vx ~= nil and vy ~= nil and vz ~= nil) then
-            DoConsoleCommand("__coop:pub_vehicle:" .. tostring(veh) .. ":" .. vx .. ":" .. vy .. ":" .. vz .. ":" .. vyaw);
-        end;
-    end;
-end;
-
-function FC3Coop_ApplyNpc()
-    local has, idStr, nx, ny, nz, nyaw = DoConsoleCommand("__coop:pop_npc");
-    if (not has or idStr == nil) then return; end;
-    idStr = tonumber(idStr);
-    if (idStr ~= nil and IsEntityValid(idStr) and CAPI_Entity.IsEntityLoaded(idStr)) then
-        pcall(CAPI_Entity.SetEntityPositionVec3, idStr, { nx, ny, nz });
-        if (nyaw ~= nil and CAPI_Entity.SetEntityAngle ~= nil) then
-            pcall(CAPI_Entity.SetEntityAngle, idStr, 2, nyaw);
-        end;
-    end;
-end;
-
-function FC3Coop_ApplyVehicle()
-    local has, idStr, vx, vy, vz, vyaw = DoConsoleCommand("__coop:pop_vehicle");
-    if (not has or idStr == nil) then return; end;
-    idStr = tonumber(idStr);
-    if (idStr ~= nil and IsEntityValid(idStr) and CAPI_Entity.IsEntityLoaded(idStr)) then
-        pcall(CAPI_Entity.SetEntityPositionVec3, idStr, { vx, vy, vz });
-        if (vyaw ~= nil and CAPI_Entity.SetEntityAngle ~= nil) then
-            pcall(CAPI_Entity.SetEntityAngle, idStr, 2, vyaw);
-        end;
     end;
 end;
 
@@ -655,14 +907,14 @@ end;
 function FC3Coop_Tick()
     local s = FC3CoopRT;
     s.ticks = s.ticks + 1;
+    if (s.isHost == nil) then s.isHost = DoConsoleCommand("__coop:is_host"); end;
     FC3Coop_HookCutscenes();
     FC3Coop_HookMissions();
     FC3Coop_DoCutsceneSkip();
     FC3Coop_DoMissions();
     FC3Coop_DoWorldProgress();
     FC3Coop_DoEntitySpawns();
-    FC3Coop_ApplyVehicle();
-    FC3Coop_ApplyNpc();
+    FC3Coop_ApplyWorldEnt();
     if (GetLocalPlayerId == nil or CAPI_Entity == nil) then return; end;
     local player = GetLocalPlayerId();
     if (player == nil or player == GetInvalidEntityId() or not CAPI_Entity.IsEntityLoaded(player)) then
@@ -672,23 +924,29 @@ function FC3Coop_Tick()
     s.px = CAPI_Entity.GetEntityPosition(player, 0);
     s.py = CAPI_Entity.GetEntityPosition(player, 1);
     s.pz = CAPI_Entity.GetEntityPosition(player, 2);
+    FC3Coop_ScanWorld(player);
     FC3Coop_PublishLocal(player);
     FC3Coop_SyncVehicle(player);
+    FC3Coop_PubNpcs();
+    FC3Coop_PubDoors();
+    FC3Coop_ApplyVehicle(player);
+    FC3Coop_ApplyNpc(player);
     FC3Coop_SyncTime();
     FC3Coop_DoCombat(player);
     -- Wait ~3 seconds (180 ticks at 60 Hz) after world load before spawning remote bodies
     if (s.ticks < 180) then return; end;
-    local _, _, _, radius = DoConsoleCommand("__coop:info");
+    local _, slot, _, radius = DoConsoleCommand("__coop:info");
+    s.localSlot = slot or 0;
     radius = radius or 110;
     s.maxDistSq = radius * radius;
     FC3Coop_DoTether(player);
-    for slot = 0, 3 do
-        FC3Coop_UpdateSlot(slot);
+    for sl = 0, 3 do
+        FC3Coop_UpdateSlot(sl);
     end;
 end;
 
 DoConsoleCommand("__coop:register_tick", FC3Coop_Tick);
-FC3Coop_Log("FC3 Campaign Co-op 2.0 native Lua runtime initialized (zero-recompile tick registered)");
+FC3Coop_Log("FC3 Campaign Co-op 2.0 native Lua runtime initialized (host-authoritative world sync + direct tick)");
 )LUA";
 
 int run_lua_string_seh(
@@ -1084,6 +1342,10 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
                                             kCoopBootstrapLua2, "@fc3coop_init2", err_buf, sizeof(err_buf));
                 }
                 if (rc == 0) {
+                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                                            kCoopBootstrapLua3, "@fc3coop_init3", err_buf, sizeof(err_buf));
+                }
+                if (rc == 0) {
                     last_lua_state_ = L;
                     log_msg("[LuaExec] Bootstrapped v2.0 Lua runtime on L=0x%08X (direct_tick=%d)",
                             static_cast<unsigned>(reinterpret_cast<uintptr_t>(L)),
@@ -1269,16 +1531,23 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
+    if (std::strcmp(sub, "is_host") == 0) {
+        lua_push_bool(L, net_ ? net_->is_host() : cfg_.is_host);
+        return 1;
+    }
+
     if (std::strncmp(sub, "pub_vehicle:", 12) == 0 && net_) {
         unsigned long long vid = 0;
-        float vx = 0, vy = 0, vz = 0, vyaw = 0;
-        if (std::sscanf(sub + 12, "%llu:%f:%f:%f:%f", &vid, &vx, &vy, &vz, &vyaw) == 5) {
+        float vx = 0, vy = 0, vz = 0, vp = 0, vr = 0, vyaw = 0;
+        int drv = 255;
+        int parsed = std::sscanf(sub + 12, "%llu:%f:%f:%f:%f:%f:%f:%d", &vid, &vx, &vy, &vz, &vp, &vr, &vyaw, &drv);
+        if (parsed == 8 || std::sscanf(sub + 12, "%llu:%f:%f:%f:%f", &vid, &vx, &vy, &vz, &vyaw) == 5) {
             VehicleStatePayload vs{};
             vs.vehicle_net_id = net_->entity_ids().to_net(static_cast<uint64_t>(vid));
-            vs.driver_slot = net_->local_slot();
-            vs.seat_mask = static_cast<uint8_t>(1u << (vs.driver_slot & 3u));
+            vs.driver_slot = (parsed == 8) ? static_cast<uint8_t>(drv & 0xFF) : net_->local_slot();
+            vs.seat_mask = (vs.driver_slot < MAX_COOP_PLAYERS) ? static_cast<uint8_t>(1u << (vs.driver_slot & 3u)) : 0;
             vs.pos[0] = vx; vs.pos[1] = vy; vs.pos[2] = vz;
-            vs.angles[2] = vyaw;
+            vs.angles[0] = vp; vs.angles[1] = vr; vs.angles[2] = vyaw;
             net_->publish_vehicle_state(vs);
             lua_push_bool(L, true);
             return 1;
@@ -1287,9 +1556,88 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
+    if (std::strncmp(sub, "pub_npc:", 8) == 0 && net_) {
+        if (net_->is_host()) {
+            unsigned long long nid = 0;
+            float nx = 0, ny = 0, nz = 0, nyaw = 0;
+            int alive = 1;
+            if (std::sscanf(sub + 8, "%llu:%f:%f:%f:%f:%d", &nid, &nx, &ny, &nz, &nyaw, &alive) == 6) {
+                if (npc_batch_.count >= MAX_NPC_SNAPSHOT_ENTRIES) {
+                    net_->publish_npc_snapshot(npc_batch_);
+                    npc_batch_.count = 0;
+                }
+                auto& e = npc_batch_.entries[npc_batch_.count++];
+                e.net_id = net_->entity_ids().to_net(static_cast<uint64_t>(nid));
+                e.pos[0] = nx; e.pos[1] = ny; e.pos[2] = nz;
+                e.yaw = nyaw;
+                e.flags = alive ? 1u : 0u;
+                e.health_pct = alive ? 100u : 0u;
+                lua_push_bool(L, true);
+                return 1;
+            }
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "flush_npcs") == 0 && net_) {
+        if (net_->is_host() && npc_batch_.count > 0) {
+            net_->publish_npc_snapshot(npc_batch_);
+            npc_batch_.count = 0;
+        }
+        lua_push_bool(L, true);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "pub_world_ent:", 14) == 0 && net_) {
+        int kind = 0, st = 0;
+        unsigned long long eid = 0;
+        float x = 0, y = 0, z = 0, p = 0, r = 0, yaw = 0;
+        if (std::sscanf(sub + 14, "%d:%llu:%d:%f:%f:%f:%f:%f:%f", &kind, &eid, &st, &x, &y, &z, &p, &r, &yaw) == 9) {
+            WorldEntityStatePayload we{};
+            we.entity_id = net_->entity_ids().to_net(static_cast<uint64_t>(eid));
+            we.kind = static_cast<uint8_t>(kind & 0xFF);
+            we.state = static_cast<uint8_t>(st & 0xFF);
+            we.pos[0] = x; we.pos[1] = y; we.pos[2] = z;
+            we.angles[0] = p; we.angles[1] = r; we.angles[2] = yaw;
+            net_->broadcast_world_entity_state(we);
+            lua_push_bool(L, true);
+            return 1;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "pop_world_ent") == 0 && net_ && fn_lua_pushstring_esi_) {
+        WorldEntityStatePayload we{};
+        if (net_->consume_world_entity_state(we)) {
+            last_popped_we_ = we;
+            char id_str[32] = {};
+            std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(net_->entity_ids().to_local(we.entity_id)));
+            lua_push_bool(L, true);
+            lua_push_float(L, static_cast<float>(we.kind));
+            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            lua_push_float(L, static_cast<float>(we.state));
+            return 4;
+        }
+        lua_push_bool(L, false);
+        return 1;
+    }
+
+    if (std::strcmp(sub, "pop_world_ent_xform") == 0) {
+        lua_push_float(L, last_popped_we_.pos[0]);
+        lua_push_float(L, last_popped_we_.pos[1]);
+        lua_push_float(L, last_popped_we_.pos[2]);
+        lua_push_float(L, last_popped_we_.angles[0]);
+        lua_push_float(L, last_popped_we_.angles[1]);
+        lua_push_float(L, last_popped_we_.angles[2]);
+        return 6;
+    }
+
     if (std::strcmp(sub, "pop_npc") == 0 && net_ && fn_lua_pushstring_esi_) {
         NpcEntryWire entry{};
         if (!net_->is_host() && net_->consume_npc_entry(entry)) {
+            last_popped_npc_alive_ = (entry.flags & 1u) != 0;
             const uint64_t local_id = net_->entity_ids().to_local(entry.net_id);
             char id_str[32] = {};
             std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(local_id));
@@ -1305,9 +1653,15 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
+    if (std::strcmp(sub, "pop_npc_alive") == 0) {
+        lua_push_bool(L, last_popped_npc_alive_);
+        return 1;
+    }
+
     if (std::strcmp(sub, "pop_vehicle") == 0 && net_ && fn_lua_pushstring_esi_) {
         VehicleStatePayload vs{};
         if (net_->consume_vehicle_state(vs) && vs.driver_slot != net_->local_slot()) {
+            last_popped_veh_ = vs;
             const uint64_t local_id = net_->entity_ids().to_local(vs.vehicle_net_id);
             char id_str[32] = {};
             std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(local_id));
@@ -1316,11 +1670,18 @@ int EngineBridge::on_lua_console_command(void* L) {
             lua_push_float(L, vs.pos[0]);
             lua_push_float(L, vs.pos[1]);
             lua_push_float(L, vs.pos[2]);
-            lua_push_float(L, vs.angles[2]);
-            return 6;
+            return 5;
         }
         lua_push_bool(L, false);
         return 1;
+    }
+
+    if (std::strcmp(sub, "pop_vehicle_rot") == 0) {
+        lua_push_float(L, last_popped_veh_.angles[0]);
+        lua_push_float(L, last_popped_veh_.angles[1]);
+        lua_push_float(L, last_popped_veh_.angles[2]);
+        lua_push_float(L, static_cast<float>(last_popped_veh_.driver_slot));
+        return 4;
     }
 
     if (std::strcmp(sub, "pop_cutscene_skip") == 0) {

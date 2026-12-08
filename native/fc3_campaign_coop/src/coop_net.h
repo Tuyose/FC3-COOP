@@ -118,6 +118,8 @@ public:
     bool consume_mission_event(MissionStatePayload& out);
     void broadcast_world_progress(const WorldProgressPayload& wp);
     bool consume_world_progress(WorldProgressPayload& out);
+    void broadcast_world_entity_state(const WorldEntityStatePayload& we);
+    bool consume_world_entity_state(WorldEntityStatePayload& out);
 
     // All-players consensus cutscene skip (keybind-only, reliable)
     void cast_cutscene_skip_vote(uint32_t cutscene_seq_id = 0);
@@ -224,10 +226,10 @@ private:
     std::vector<EntitySpawnPayload> pending_spawns_;
     std::vector<MissionStatePayload> pending_missions_;
     std::vector<WorldProgressPayload> pending_world_progress_;
+    std::vector<WorldEntityStatePayload> pending_world_entities_;
     WorldTimePayload pending_world_time_{};
     bool has_pending_world_time_ = false;
-    VehicleStatePayload pending_vehicle_{};
-    bool has_pending_vehicle_ = false;
+    std::vector<VehicleStatePayload> pending_vehicles_;
     NpcSnapshotPayload pending_npc_snapshot_{};
     bool has_pending_npc_snapshot_ = false;
     std::vector<NpcEntryWire> pending_npc_entries_;

@@ -42,6 +42,7 @@ enum class PacketType : uint8_t {
     Pong = 20,
     VehicleState = 21,
     NpcSnapshot = 22,
+    WorldEntityState = 23,
 };
 
 enum class WelcomeStatus : uint8_t {
@@ -224,6 +225,20 @@ constexpr size_t MAX_NPC_SNAPSHOT_ENTRIES = 16;
 struct NpcSnapshotPayload {
     uint8_t count;           // <= MAX_NPC_SNAPSHOT_ENTRIES
     NpcEntryWire entries[MAX_NPC_SNAPSHOT_ENTRIES];
+};
+
+enum WorldEntityKind : uint8_t {
+    WEK_DOOR = 1,            // Interactive/pushable door (angles[3] + state)
+    WEK_ALARM = 2,           // Outpost alarm (state 0=Idle,1=Active,2=Disabled,3=Destroyed)
+    WEK_INTERACTABLE = 3,    // Switch / compound object / usable prop
+};
+
+struct WorldEntityStatePayload {
+    uint64_t entity_id;      // 64-bit Dunia entity ID (or dynamic net_id)
+    uint8_t kind;            // WorldEntityKind
+    uint8_t state;           // Door: 1=Push,2=Pull,3=Closed; Alarm: 0..3; Interact: state
+    float pos[3];            // World position for spatial fallback matching
+    float angles[3];         // Pitch, roll, yaw (degrees)
 };
 #pragma pack(pop)
 

@@ -61,6 +61,11 @@ private:
     uint8_t local_extra_flags_ = 0;
     uint64_t last_net_send_ms_ = 0;
     uint64_t last_diag_log_ms_ = 0;
+
+    NpcSnapshotPayload npc_batch_{};
+    bool last_popped_npc_alive_ = true;
+    VehicleStatePayload last_popped_veh_{};
+    WorldEntityStatePayload last_popped_we_{};
 };
 
 } // namespace fc3coop
