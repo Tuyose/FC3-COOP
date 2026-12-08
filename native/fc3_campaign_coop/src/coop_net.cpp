@@ -848,7 +848,7 @@ void CoopNet::update_loopback_sim(uint64_t now) {
     sim.vel[2] = 0.0f;
     sim.angles[0] = 0.0f;
     sim.angles[1] = 0.0f;
-    sim.angles[2] = (angle + 1.5707963f) * 57.2957795f;
+    sim.angles[2] = angle + 1.5707963f; // radians (matches Native_GetEntityAngles)
     sim.health = 100.0f;
 
     peers_[1].active = true;

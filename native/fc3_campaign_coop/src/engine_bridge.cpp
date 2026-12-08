@@ -370,11 +370,24 @@ function FC3Coop_StepPos(p, ent, pos)
     if (d2 > 25.0) then
         p.cx, p.cy, p.cz = pos[1], pos[2], tz;
     elseif (d2 > 0.0004) then
-        p.cx = p.cx + dx * 0.16;
-        p.cy = p.cy + dy * 0.16;
-        p.cz = p.cz + dz * 0.16;
+        p.cx = p.cx + dx * 0.22;
+        p.cy = p.cy + dy * 0.22;
+        p.cz = p.cz + dz * 0.22;
     end;
     return { p.cx, p.cy, p.cz };
+end;
+
+function FC3Coop_StepYaw(p, ent, yaw)
+    if (yaw == nil or CAPI_Entity.SetEntityAngle == nil) then return; end;
+    if (p.yaw == nil) then
+        p.yaw = yaw;
+    else
+        local diff = yaw - p.yaw;
+        while (diff > 3.1415926) do diff = diff - 6.2831853; end;
+        while (diff < -3.1415926) do diff = diff + 6.2831853; end;
+        p.yaw = p.yaw + diff * 0.25;
+    end;
+    pcall(function() CAPI_Entity.SetEntityAngle(ent, 2, p.yaw); end);
 end;
 
 function FC3Coop_SyncStance(p, ent, stance)
@@ -385,25 +398,26 @@ function FC3Coop_SyncStance(p, ent, stance)
     end;
 end;
 
-function FC3Coop_SyncPeer(slot, p, pos, rot, stance)
+function FC3Coop_SyncPeer(slot, p, pos, yaw, stance)
     local ent = p.entity;
     local valid = ent ~= nil and IsEntityValid(ent);
     if (valid and CAPI_Entity.IsEntityLoaded(ent)) then
         p.unloaded = 0;
         FC3Coop_AcquirePeer(slot, p, ent);
         CAPI_Entity.SetEntityPositionVec3(ent, FC3Coop_StepPos(p, ent, pos));
+        FC3Coop_StepYaw(p, ent, yaw);
         FC3Coop_SyncStance(p, ent, stance);
     elseif (ent ~= nil) then
         p.unloaded = p.unloaded + 1;
         if (p.unloaded >= 300) then
             if (valid) then pcall(function() CAPI_Entity.RemoveEntity(ent); end); end;
-            p.entity, p.unloaded, p.cx = nil, 0, nil;
+            p.entity, p.unloaded, p.cx, p.yaw = nil, 0, nil, nil;
             FC3Coop_Log("Slot " .. slot .. " body unloaded for 5s; respawning");
         end;
     end;
 end;
 
-function FC3Coop_HandleActive(slot, pos, rot, stance)
+function FC3Coop_HandleActive(slot, pos, yaw, stance)
     local s = FC3CoopRT;
     local p = s.peers[slot];
     if (p == nil) then
@@ -412,18 +426,18 @@ function FC3Coop_HandleActive(slot, pos, rot, stance)
     end;
     if (FC3Coop_DistSq(pos) > s.maxDistSq) then return; end;
     if (p.entity == nil or not IsEntityValid(p.entity)) then
-        FC3Coop_SpawnPeer(slot, p, pos, rot);
+        FC3Coop_SpawnPeer(slot, p, pos, { 0, 0, yaw or 0 });
     end;
-    FC3Coop_SyncPeer(slot, p, pos, rot, stance);
+    FC3Coop_SyncPeer(slot, p, pos, yaw, stance);
 end;
 
 function FC3Coop_UpdateSlot(slot)
-    local active, x, y, z, stance = DoConsoleCommand("__coop:peer_pos:" .. slot);
+    local active, x, y, z, yaw, stance = DoConsoleCommand("__coop:peer_pos:" .. slot);
     if (not active) then
         FC3Coop_ClearPeer(slot);
         return;
     end;
-    FC3Coop_HandleActive(slot, { x, y, z }, { 0, 0, 0 }, stance);
+    FC3Coop_HandleActive(slot, { x, y, z }, yaw, stance);
 end;
 
 function FC3Coop_PublishLocal(player)
@@ -945,7 +959,7 @@ int EngineBridge::on_lua_console_command(void* L) {
     }
 
     if (std::strncmp(sub, "peer_pos:", 9) == 0) {
-        // Lightweight 5-value query (keeps Dunia 2 Lua 5.1 register count <= 6)
+        // Lightweight 6-value dead-reckoned query (keeps Dunia 2 Lua 5.1 register count <= 7)
         const int slot = std::atoi(sub + 9);
         RemotePlayerState st{};
         const uint64_t now = GetTickCount64();
@@ -958,12 +972,20 @@ int EngineBridge::on_lua_console_command(void* L) {
             lua_push_bool(L, false);
             return 1;
         }
+        // Velocity dead-reckoning between 20 Hz UDP packets (capped at 120 ms to prevent overshoot)
+        const float age_s = (now > st.last_update_ms)
+            ? std::fmin(static_cast<float>(now - st.last_update_ms) * 0.001f, 0.12f)
+            : 0.0f;
+        const float px = st.transform.pos[0] + st.transform.vel[0] * age_s;
+        const float py = st.transform.pos[1] + st.transform.vel[1] * age_s;
+        const float pz = st.transform.pos[2] + st.transform.vel[2] * age_s;
         lua_push_bool(L, true);
-        lua_push_float(L, st.transform.pos[0]);
-        lua_push_float(L, st.transform.pos[1]);
-        lua_push_float(L, st.transform.pos[2]);
+        lua_push_float(L, px);
+        lua_push_float(L, py);
+        lua_push_float(L, pz);
+        lua_push_float(L, st.transform.angles[2]); // yaw in radians
         lua_push_float(L, static_cast<float>(st.transform.stance));
-        return 5;
+        return 6;
     }
 
     if (std::strncmp(sub, "peer:", 5) == 0) {

@@ -143,27 +143,33 @@ class Player2App(tk.Tk):
                     last_hb = now
                     self._send_pkt(10, self.slot, b"\x01")
                 if self.pos is not None and now - last_send >= 0.05:
-                    dt = now - last_send if last_send else 0.05
+                    dt = min(now - last_send, 0.1) if last_send else 0.05
                     last_send = now
-                    speed = 4.0 * min(dt, 0.1)
+                    vx = vy = vz = 0.0
+                    move_speed = 4.2
                     if "w" in self.keys:
-                        self.pos[1] += speed
+                        vy += move_speed
                     if "s" in self.keys:
-                        self.pos[1] -= speed
+                        vy -= move_speed
                     if "d" in self.keys:
-                        self.pos[0] += speed
+                        vx += move_speed
                     if "a" in self.keys:
-                        self.pos[0] -= speed
+                        vx -= move_speed
                     if "q" in self.keys:
-                        self.pos[2] += speed * 0.5
+                        vz += move_speed * 0.5
                     if "e" in self.keys:
-                        self.pos[2] -= speed * 0.5
+                        vz -= move_speed * 0.5
+                    if vx != 0.0 or vy != 0.0:
+                        self.yaw = math.atan2(vy, vx)
+                    self.pos[0] += vx * dt
+                    self.pos[1] += vy * dt
+                    self.pos[2] += vz * dt
                     tf = struct.pack(
                         "<BBBBI3f3f3ffI",
                         self.slot, 1, self.stance, self.slot, frame,
                         self.pos[0], self.pos[1], self.pos[2],
                         0.0, 0.0, self.yaw,
-                        0.0, 0.0, 0.0,
+                        vx, vy, vz,
                         100.0, 0,
                     )
                     frame += 1
