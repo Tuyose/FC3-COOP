@@ -356,24 +356,51 @@ function FC3Coop_AcquirePeer(slot, p, ent)
     end;
 end;
 
-function FC3Coop_SyncPeer(slot, p, pos, rot)
+function FC3Coop_StepPos(p, pos)
+    if (p.cx == nil) then
+        p.cx, p.cy, p.cz = pos[1], pos[2], pos[3];
+        return pos;
+    end;
+    local dx = pos[1] - p.cx;
+    local dy = pos[2] - p.cy;
+    local dz = pos[3] - p.cz;
+    if (dx * dx + dy * dy + dz * dz > 16.0) then
+        p.cx, p.cy, p.cz = pos[1], pos[2], pos[3];
+    else
+        p.cx = p.cx + dx * 0.35;
+        p.cy = p.cy + dy * 0.35;
+        p.cz = p.cz + dz * 0.35;
+    end;
+    return { p.cx, p.cy, p.cz };
+end;
+
+function FC3Coop_SyncStance(p, ent, stance)
+    if (stance == nil or stance == p.stance) then return; end;
+    p.stance = stance;
+    if (CAPI_Pawn ~= nil and CAPI_Pawn.SetPawnStance ~= nil) then
+        pcall(function() CAPI_Pawn.SetPawnStance(ent, stance); end);
+    end;
+end;
+
+function FC3Coop_SyncPeer(slot, p, pos, rot, stance)
     local ent = p.entity;
     local valid = ent ~= nil and IsEntityValid(ent);
     if (valid and CAPI_Entity.IsEntityLoaded(ent)) then
         p.unloaded = 0;
         FC3Coop_AcquirePeer(slot, p, ent);
-        CAPI_Entity.SetEntityPositionVec3(ent, pos);
+        CAPI_Entity.SetEntityPositionVec3(ent, FC3Coop_StepPos(p, pos));
+        FC3Coop_SyncStance(p, ent, stance);
     elseif (ent ~= nil) then
         p.unloaded = p.unloaded + 1;
-        if (p.unloaded >= 100) then
+        if (p.unloaded >= 300) then
             if (valid) then pcall(function() CAPI_Entity.RemoveEntity(ent); end); end;
-            p.entity, p.unloaded = nil, 0;
+            p.entity, p.unloaded, p.cx = nil, 0, nil;
             FC3Coop_Log("Slot " .. slot .. " body unloaded for 5s; respawning");
         end;
     end;
 end;
 
-function FC3Coop_HandleActive(slot, pos, rot)
+function FC3Coop_HandleActive(slot, pos, rot, stance)
     local s = FC3CoopRT;
     local p = s.peers[slot];
     if (p == nil) then
@@ -384,16 +411,31 @@ function FC3Coop_HandleActive(slot, pos, rot)
     if (p.entity == nil or not IsEntityValid(p.entity)) then
         FC3Coop_SpawnPeer(slot, p, pos, rot);
     end;
-    FC3Coop_SyncPeer(slot, p, pos, rot);
+    FC3Coop_SyncPeer(slot, p, pos, rot, stance);
 end;
 
 function FC3Coop_UpdateSlot(slot)
-    local active, x, y, z, rx, ry, rz = DoConsoleCommand("__coop:peer:" .. slot);
+    local active, x, y, z, stance = DoConsoleCommand("__coop:peer_pos:" .. slot);
     if (not active) then
         FC3Coop_ClearPeer(slot);
         return;
     end;
-    FC3Coop_HandleActive(slot, { x, y, z }, { rx or 0, ry or 0, rz or 0 });
+    FC3Coop_HandleActive(slot, { x, y, z }, { 0, 0, 0 }, stance);
+end;
+
+function FC3Coop_PublishLocal(player)
+    if (FC3CoopRT.ticks % 3 ~= 0 or CAPI_Pawn == nil) then return; end;
+    local st = 0;
+    local fl = 0;
+    if (CAPI_Pawn.GetPawnStance ~= nil) then
+        local ok, v = pcall(function() return CAPI_Pawn.GetPawnStance(player); end);
+        if (ok and type(v) == "number") then st = v; end;
+    end;
+    if (CAPI_Pawn.IsPawnDead ~= nil) then
+        local ok, d = pcall(function() return CAPI_Pawn.IsPawnDead(player); end);
+        if (ok and d == true) then fl = fl + 64; end;
+    end;
+    DoConsoleCommand("__coop:local_state:" .. tostring(st) .. ":" .. tostring(fl));
 end;
 
 function FC3Coop_Tick()
@@ -409,6 +451,7 @@ function FC3Coop_Tick()
     s.px = CAPI_Entity.GetEntityPosition(player, 0);
     s.py = CAPI_Entity.GetEntityPosition(player, 1);
     s.pz = CAPI_Entity.GetEntityPosition(player, 2);
+    FC3Coop_PublishLocal(player);
     local _, _, _, radius = DoConsoleCommand("__coop:info");
     radius = radius or 110;
     s.maxDistSq = radius * radius;
@@ -689,10 +732,15 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
     // Transmit local player transform at 20 Hz (50 ms) over UDP without touching disk
     if (net_ && player_loaded && !is_paused && (now_ms - last_net_send_ms_) >= 50) {
         last_net_send_ms_ = now_ms;
+        const float horiz_speed_sq = vel.x * vel.x + vel.y * vel.y;
+        uint8_t flags = static_cast<uint8_t>(PTF_LOADED | local_extra_flags_);
+        if (horiz_speed_sq > 20.25f) { // > 4.5 m/s
+            flags |= PTF_SPRINTING;
+        }
         PlayerTransformPayload tf{};
         tf.slot = net_->local_slot();
-        tf.flags = PTF_LOADED;
-        tf.stance = 0;
+        tf.flags = flags;
+        tf.stance = local_stance_;
         tf.archetype_id = tf.slot;
         tf.engine_frame = frame_id;
         tf.pos[0] = pos.x;
@@ -708,8 +756,8 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
         net_->publish_local_transform(tf);
     }
 
-    // Drive 4-player remote body spawn/sync + F9 teleport directly on the live Lua VM at 20 Hz
-    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 50) {
+    // Drive 4-player remote body smooth interpolation + F9 teleport + cutscene skip at 60 Hz (16 ms)
+    if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 16) {
         last_lua_tick_ms_ = now_ms;
         void* L = read_lua_state_seh(pp_lua_mgr_);
         if (L) {
@@ -813,9 +861,41 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 4;
     }
 
+    if (std::strncmp(sub, "local_state:", 12) == 0) {
+        int st = 0, fl = 0;
+        if (std::sscanf(sub + 12, "%d:%d", &st, &fl) == 2) {
+            local_stance_ = static_cast<uint8_t>(st & 0xFF);
+            local_extra_flags_ = static_cast<uint8_t>(fl & 0xFE);
+        }
+        lua_push_bool(L, true);
+        return 1;
+    }
+
+    if (std::strncmp(sub, "peer_pos:", 9) == 0) {
+        // Lightweight 5-value query (keeps Dunia 2 Lua 5.1 register count <= 6)
+        const int slot = std::atoi(sub + 9);
+        RemotePlayerState st{};
+        const uint64_t now = GetTickCount64();
+        const bool local_self = net_ && (static_cast<int>(net_->local_slot()) == slot);
+        const bool ok = net_ && !local_self && slot >= 0 && slot < static_cast<int>(MAX_COOP_PLAYERS) &&
+                        net_->get_player_state(static_cast<uint8_t>(slot), st) &&
+                        (st.transform.flags & PTF_LOADED) != 0 &&
+                        (now - st.last_update_ms) <= PEER_TIMEOUT_MS;
+        if (!ok) {
+            lua_push_bool(L, false);
+            return 1;
+        }
+        lua_push_bool(L, true);
+        lua_push_float(L, st.transform.pos[0]);
+        lua_push_float(L, st.transform.pos[1]);
+        lua_push_float(L, st.transform.pos[2]);
+        lua_push_float(L, static_cast<float>(st.transform.stance));
+        return 5;
+    }
+
     if (std::strncmp(sub, "peer:", 5) == 0) {
         // __coop:peer:<0..3>
-        // Returns: active(bool), x, y, z, rx, ry, rz, vx, vy, vz, flags, archetype_id (12 values < LUA_MINSTACK=20)
+        // Returns: active(bool), x, y, z, rx, ry, rz, vx, vy, vz, flags, archetype_id, stance (13 values < LUA_MINSTACK=20)
         const int slot = std::atoi(sub + 5);
         RemotePlayerState st{};
         const uint64_t now = GetTickCount64();
@@ -840,7 +920,8 @@ int EngineBridge::on_lua_console_command(void* L) {
         lua_push_float(L, st.transform.vel[2]);
         lua_push_float(L, static_cast<float>(st.transform.flags));
         lua_push_float(L, static_cast<float>(st.transform.archetype_id));
-        return 12;
+        lua_push_float(L, static_cast<float>(st.transform.stance));
+        return 13;
     }
 
     if (std::strncmp(sub, "bind_entity:", 12) == 0 && net_) {

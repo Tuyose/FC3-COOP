@@ -89,6 +89,7 @@ class App(tk.Tk):
         host_ip = cfg.get("host_ip", "")
         self.ip_var = tk.StringVar(value="" if host_ip == "127.0.0.1" else host_ip)
         self.skip_key_var = tk.StringVar(value=cfg.get("cutscene_skip_key", "F8"))
+        self.loopback_var = tk.BooleanVar(value=bool(cfg.get("loopback_mode", False)))
         self.update_var = tk.StringVar(value=f"v{fc3_updater.APP_VERSION} (checking GitHub...)" if auto_check_updates else f"v{fc3_updater.APP_VERSION}")
         self.pending_update: fc3_updater.UpdateInfo | None = None
         self.status_vars = {k: tk.StringVar(value="...") for k in ("game", "install", "laa", "running")}
@@ -161,6 +162,11 @@ class App(tk.Tk):
         ttk.Label(self.host_row, text="Give friends this IP: " +
                   (", ".join(f"{ip} ({k})" for k, ip in ips) or "none found")).pack(side="left")
         ttk.Button(self.host_row, text="Copy", width=6, command=self.copy_ip).pack(side="left", padx=8)
+        ttk.Checkbutton(
+            self.host_row,
+            text="Solo Test Mode (spawn SimGrant partner)",
+            variable=self.loopback_var,
+        ).pack(side="right", padx=6)
 
         launch_row = ttk.Frame(play)
         launch_row.pack(fill="x", padx=6, pady=2)
@@ -409,8 +415,9 @@ class App(tk.Tk):
             return
         name = self.name_var.get().strip() or "Player"
         skip_key = self.skip_key_var.get().strip() or "F8"
+        loopback = bool(self.loopback_var.get()) if host else False
         self.run_task(
-            lambda: fc3_setup.launch_game(g, name, host, ip, cutscene_skip_key=skip_key),
+            lambda: fc3_setup.launch_game(g, name, host, ip, cutscene_skip_key=skip_key, loopback_mode=loopback),
             "Launching Far Cry 3...",
         )
 

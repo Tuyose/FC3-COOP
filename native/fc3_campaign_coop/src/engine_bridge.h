@@ -53,6 +53,8 @@ private:
     bool has_prev_pos_ = false;
     float prev_pos_[3] = {};
     double prev_game_time_ = 0.0;
+    uint8_t local_stance_ = 0;
+    uint8_t local_extra_flags_ = 0;
     uint64_t last_net_send_ms_ = 0;
     uint64_t last_diag_log_ms_ = 0;
 };

@@ -146,6 +146,7 @@ def write_coop_ini(
     player_name: str,
     port: int = DEFAULT_PORT,
     cutscene_skip_key: str = "F8",
+    loopback_mode: bool = False,
 ) -> None:
     ini = game / COOP_INI_REL
     content = (
@@ -161,7 +162,7 @@ def write_coop_ini(
         f"HostIP={host_ip or '127.0.0.1'}\n"
         f"SyncPort={port}\n"
         "MaxPlayers=4\n"
-        "LoopbackMode=0\n"
+        f"LoopbackMode={1 if (is_host and loopback_mode) else 0}\n"
     )
     tmp = ini.with_name(ini.name + ".new")
     try:
@@ -470,6 +471,7 @@ def launch_game(
     is_host: bool,
     host_ip: str,
     cutscene_skip_key: str = "F8",
+    loopback_mode: bool = False,
 ) -> None:
     """Write fc3_coop.ini and start the game (used by Play.bat and the GUI)."""
     check_game_dir(game)
@@ -481,6 +483,7 @@ def launch_game(
         role="host" if is_host else "join",
         host_ip=host_ip,
         cutscene_skip_key=cutscene_skip_key or "F8",
+        loopback_mode=bool(loopback_mode),
     )
     write_coop_ini(
         game,
@@ -488,6 +491,7 @@ def launch_game(
         host_ip=host_ip,
         player_name=name,
         cutscene_skip_key=cutscene_skip_key or "F8",
+        loopback_mode=loopback_mode,
     )
     print(f"Configured bin\\fc3_coop.ini ({'HOST' if is_host else 'GUEST -> ' + host_ip}, UDP {DEFAULT_PORT}, Skip={cutscene_skip_key}).")
 
