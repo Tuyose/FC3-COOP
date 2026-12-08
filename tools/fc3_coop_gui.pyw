@@ -42,7 +42,11 @@ SKIP_KEY_CHOICES = ("F6", "F7", "F8", "F9", "F10", "F11", "F12", "K", "BACKSPACE
 
 
 def looks_like_game(p: Path) -> bool:
-    return (p / "bin/FC3.dll").is_file() and (p / "data_win32/patch.fat").is_file()
+    return (
+        (p / "bin/FC3.dll").is_file()
+        and (p / "data_win32/patch.fat").is_file()
+        and ((p / "bin/farcry3.exe").is_file() or (p / "bin/farcry3_d3d11.exe").is_file())
+    )
 
 
 def detect_ips() -> list[tuple[str, str]]:

@@ -65,6 +65,17 @@ Config load_config(const std::wstring& dll_dir) {
     cfg.player_name = read_ini_str(ini.c_str(), L"General", L"PlayerName", "Player");
     cfg.cutscene_skip_key = read_ini_str(ini.c_str(), L"CampaignCoop", L"CutsceneSkipKey", "F8");
 
+    // Optional environment overrides for 2-instance local testing on one PC
+    if (const char* env_host = std::getenv("FC3_COOP_IS_HOST")) {
+        cfg.is_host = (std::atoi(env_host) != 0);
+    }
+    if (const char* env_ip = std::getenv("FC3_COOP_HOST_IP")) {
+        if (env_ip[0] != '\0') cfg.host_ip = env_ip;
+    }
+    if (const char* env_name = std::getenv("FC3_COOP_PLAYER_NAME")) {
+        if (env_name[0] != '\0') cfg.player_name = env_name;
+    }
+
     // Parse CutsceneSkipKey name (F1..F12, BACKSPACE, single A-Z/0-9) into Windows VK code
     std::string k = cfg.cutscene_skip_key;
     for (char& ch : k) {
@@ -96,9 +107,17 @@ void log_init(const std::wstring& dll_dir, bool enabled) {
         g_log_fp = nullptr;
     }
 
-    // Prefer bin\fc3_coop.log next to the DLL so reports and users find it immediately;
+    // Prefer bin\fc3_coop.log next to the DLL (or FC3_COOP_LOG_NAME for 2-instance local tests);
     // fall back to %LOCALAPPDATA%\FC3CampaignCoop\fc3_coop.log if bin is read-only.
-    std::wstring primary = dll_dir + L"\\fc3_coop.log";
+    std::wstring log_name = L"fc3_coop.log";
+    if (const char* env_log = std::getenv("FC3_COOP_LOG_NAME")) {
+        if (env_log[0] != '\0') {
+            wchar_t wlog[128] = {};
+            MultiByteToWideChar(CP_UTF8, 0, env_log, -1, wlog, 128);
+            log_name = wlog;
+        }
+    }
+    std::wstring primary = dll_dir + L"\\" + log_name;
     g_log_fp = _wfsopen(primary.c_str(), L"w", _SH_DENYNO);
     if (g_log_fp) {
         g_log_path = primary;

@@ -99,9 +99,16 @@ def check_game_closed() -> None:
         sys.exit("Far Cry 3 is running. Close the game and try again.")
 
 
+def has_game_exe(game: Path) -> bool:
+    return any((game / exe).is_file() for exe in EXES)
+
+
 def check_game_dir(game: Path) -> None:
-    if not all((game / rel).is_file() for rel in FILES) or not (game / "bin").is_dir():
-        sys.exit(f"Not a Far Cry 3 folder (needs data_win32\\patch.fat, patch.dat and bin): {game}")
+    if not all((game / rel).is_file() for rel in FILES) or not (game / "bin").is_dir() or not has_game_exe(game):
+        sys.exit(
+            f"Not a playable Far Cry 3 folder (needs bin\\farcry3.exe or farcry3_d3d11.exe, "
+            f"data_win32\\patch.fat and patch.dat): {game}"
+        )
 
 
 def backup_saves(game: Path) -> Path | None:
@@ -219,15 +226,22 @@ def save_manifest(game: Path, manifest: dict) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def check_live(game: Path, manifest: dict) -> None:
+def check_live(game: Path, manifest: dict, *, only_rels: set[str] | None = None) -> None:
     """Only overwrite a backed up file if it is that original or something this tool installed."""
     for rel, meta in manifest["backed_up"].items():
+        if only_rels is not None and rel not in only_rels:
+            continue
         if (game / rel).is_file():
             known = [meta["sha256"], *manifest.get("installed", {}).get(rel, [])]
+            if rel in EXES:
+                bkp_file = game / BACKUP / "files" / rel
+                if bkp_file.is_file():
+                    laa_bytes, _ = enable_pe_laa_bytes(bkp_file.read_bytes())
+                    known.append(hashlib.sha256(laa_bytes).hexdigest())
             if sha256(game / rel) not in known:
                 sys.exit(f"{game / rel} was changed by something else (game update or another mod).\n"
                          f"Nothing was changed. Verify the game files in your store client, then move the "
-                         f"{BACKUP} folder away and run Setup.bat again.")
+                         f"{BACKUP} folder away and run Setup again.")
 
 
 def record_installed_hash(manifest: dict, rel: str, digest: str) -> None:
@@ -281,7 +295,9 @@ def setup(game: Path, *, patch_archives: bool = False) -> None:
     manifest = load_manifest(game)
     before = json.dumps(manifest, sort_keys=True)
     check_backups(game, manifest)
-    check_live(game, manifest)
+    # In native-only mode we never touch data_win32/patch.dat or patch.fat, so don't fail on them.
+    live_scope = None if patch_archives else {*EXES, NATIVE_DLL_REL, COOP_INI_REL}
+    check_live(game, manifest, only_rels=live_scope)
 
     save_bkp = backup_saves(game)
     if save_bkp:
