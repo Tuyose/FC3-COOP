@@ -27,10 +27,24 @@ SHUTDOWN_ANCHOR = "function export:ShutDown()"
 IN_ANCHOR = "function export:In()"
 
 # Defined at chunk level, before the first vanilla function.
-LUA_BLOCK = r'''-- FC3 puppet proof
-FC3Puppet = FC3Puppet or { errors = {} };
+LUA_BLOCK = r'''-- FC3 campaign co-op Lua runtime (Phase 1 native bridge + Phase 0 fallback)
+FC3Puppet = FC3Puppet or { errors = {}, peers = {} };
+
+function FC3PuppetNativeBridge()
+    if (FC3Puppet.nativeChecked) then
+        return FC3Puppet.nativeActive;
+    end;
+    FC3Puppet.nativeChecked = true;
+    local ok, res = pcall(function() return DoConsoleCommand("__coop:ping"); end);
+    FC3Puppet.nativeActive = (ok and res == "ok:v2");
+    return FC3Puppet.nativeActive;
+end;
 
 function FC3PuppetLog(msg)
+    if (FC3PuppetNativeBridge()) then
+        pcall(function() DoConsoleCommand("__coop:log:" .. tostring(msg)); end);
+        return;
+    end;
     pcall(function()
         local f = io.open("fc3_puppet.log", "a");
         f:write(tostring(msg) .. "\n");
@@ -48,31 +62,45 @@ end;
 
 FC3PuppetLog("fc3_master chunk loaded");
 
+function FC3PuppetClearPeers()
+    if (FC3Puppet.peers) then
+        for slot, p in pairs(FC3Puppet.peers) do
+            if (p.entity ~= nil and IsEntityValid(p.entity)) then
+                pcall(function() CAPI_Entity.RemoveEntity(p.entity); end);
+            end;
+        end;
+    end;
+    FC3Puppet.peers = {};
+end;
+
 function export:FC3PuppetStart()
     local mgr = CDominoDelayManager_GetInstance();
     -- In() can run again: drop the old delay so only one ever exists.
     if (FC3Puppet.timer ~= nil) then
         pcall(function() mgr:RemoveDelay(FC3Puppet.timer); end);
     end;
+    FC3Puppet.nativeChecked = false;
     FC3Puppet.ticks, FC3Puppet.attempts, FC3Puppet.lastAttempt = 0, 0, nil;
     FC3Puppet.acquired, FC3Puppet.acquireTick, FC3Puppet.acquireFails = false, nil, 0;
     FC3Puppet.target = nil;
     FC3Puppet.unloaded, FC3Puppet.farLogged = 0, false;
-    FC3Puppet.timer = mgr:CreateDelay(0.1, self, "FC3PuppetTick");
+    FC3Puppet.peers = FC3Puppet.peers or {};
+    FC3Puppet.timer = mgr:CreateDelay(0.05, self, "FC3PuppetTick");
     if (FC3Puppet.timer == nil) then
         FC3PuppetLog("ERROR can't create timer");
         return;
     end;
     mgr:SendCommand(FC3Puppet.timer, "start");
-    FC3PuppetLog("timer started");
+    FC3PuppetLog("timer started (native=" .. tostring(FC3PuppetNativeBridge()) .. ")");
 end;
 
 function FC3PuppetStop()
     if (FC3Puppet.timer ~= nil) then
         CDominoDelayManager_GetInstance():RemoveDelay(FC3Puppet.timer);
     end;
+    FC3PuppetClearPeers();
     FC3Puppet.timer, FC3Puppet.puppet = nil, nil;
-    FC3PuppetLog("ShutDown: timer removed");
+    FC3PuppetLog("ShutDown: timer and remote bodies removed");
 end;
 
 function export:FC3PuppetTick()
@@ -85,6 +113,83 @@ function export:FC3PuppetTick()
     end);
     if (not ok) then
         FC3PuppetError(err);
+    end;
+end;
+
+-- Distinct archetypes verified present in base worlds/fc3_main/generated/entitylibrary.fcb
+FC3_SLOT_ARCHETYPES = {
+    [0] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
+    [1] = "FC3_NPC:Companions/BaseCompanion_FC3.WIL_050_Olivier",
+    [2] = "FC3_NPC:Merc/BaseMerc_FC3.Rebel_Assaulter.Rebel_Assaulter_Allied",
+    [3] = "FC3_NPC:Villagers/BaseVillager_FC3.Villager_Poor_Male",
+};
+
+function FC3PuppetSyncNativePeers(px, py, pz)
+    local s = FC3Puppet;
+    local conn, localSlot, peerCount, tetherRadius = DoConsoleCommand("__coop:info");
+    tetherRadius = tetherRadius or 110;
+    local maxDistSq = tetherRadius * tetherRadius;
+
+    for slot = 0, 3 do
+        local active, x, y, z, rx, ry, rz = DoConsoleCommand("__coop:peer:" .. slot);
+        local p = s.peers[slot];
+        if (not active) then
+            if (p and p.entity ~= nil) then
+                if (IsEntityValid(p.entity)) then
+                    pcall(function() CAPI_Entity.RemoveEntity(p.entity); end);
+                end;
+                s.peers[slot] = nil;
+                FC3PuppetLog("removed disconnected peer slot " .. slot);
+            end;
+        else
+            if (p == nil) then
+                p = { attempts = 0, lastAttempt = nil, acquired = false, acquireTick = nil, unloaded = 0 };
+                s.peers[slot] = p;
+            end;
+            local distSq = (x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2;
+            if (distSq <= maxDistSq) then
+                if (p.entity == nil or not IsEntityValid(p.entity)) then
+                    local wait = p.attempts < 10 and 40 or 200;
+                    if (p.lastAttempt == nil or s.ticks - p.lastAttempt >= wait) then
+                        local arch = FC3_SLOT_ARCHETYPES[slot] or FC3_SLOT_ARCHETYPES[3];
+                        if (p.attempts % 3 == 2) then
+                            arch = FC3_SLOT_ARCHETYPES[3];
+                        end;
+                        p.attempts = p.attempts + 1;
+                        p.lastAttempt = s.ticks;
+                        p.acquired, p.acquireTick, p.unloaded = false, nil, 0;
+                        p.entity = SpawnEntityFromArchetype(arch, x, y, z, rx or 0, ry or 0, rz or 0);
+                        FC3PuppetLog("slot " .. slot .. " spawn #" .. p.attempts .. " " .. arch .. " -> " .. tostring(p.entity));
+                    end;
+                end;
+
+                local ent = p.entity;
+                local valid = ent ~= nil and IsEntityValid(ent);
+                local loaded = valid and CAPI_Entity.IsEntityLoaded(ent);
+                if (loaded) then
+                    p.unloaded = 0;
+                    if (not p.acquired and (p.acquireTick == nil or s.ticks - p.acquireTick >= 40)) then
+                        p.acquireTick = s.ticks;
+                        local ok, res = pcall(function() return CAPI_AI.AcquireControl(ent, true); end);
+                        p.acquired = ok and res == true;
+                        if (p.acquired) then
+                            pcall(function() CAPI_Pawn.ShutdownGOSM(ent); end);
+                            FC3PuppetLog("slot " .. slot .. " AcquireControl+ShutdownGOSM ok");
+                        end;
+                    end;
+                    local posVec = luavec and luavec.new(x, y, z) or { x, y, z };
+                    local angVec = luavec and luavec.new(rx or 0, ry or 0, rz or 0) or { rx or 0, ry or 0, rz or 0 };
+                    CAPI_Entity.SetEntityPositionVec3(ent, posVec);
+                    CAPI_Entity.SetEntityAngles(ent, angVec);
+                elseif (ent ~= nil) then
+                    p.unloaded = p.unloaded + 1;
+                    if (p.unloaded >= 100) then
+                        if (valid) then CAPI_Entity.RemoveEntity(ent); end;
+                        p.entity, p.unloaded = nil, 0;
+                    end;
+                end;
+            end;
+        end;
     end;
 end;
 
@@ -123,6 +228,12 @@ function export:FC3PuppetBody()
     local px = CAPI_Entity.GetEntityPosition(player, 0);
     local py = CAPI_Entity.GetEntityPosition(player, 1);
     local pz = CAPI_Entity.GetEntityPosition(player, 2);
+
+    -- Phase 1 native bridge path: zero file I/O, up to 4 players, full 3D position + facing angles
+    if (FC3PuppetNativeBridge()) then
+        FC3PuppetSyncNativePeers(px, py, pz);
+        return;
+    end;
 
     pcall(function()
         local f = io.open("fc3_player_pos.txt", "w");

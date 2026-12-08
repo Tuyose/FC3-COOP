@@ -13,8 +13,10 @@ set(MINHOOK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../refs/far_cry_3/ext/MinHook")
 add_library(dinput8 SHARED
     src/main.cpp
     src/config.cpp
+    src/crash_handler.cpp
     src/coop_net.cpp
     src/director.cpp
+    src/engine_bridge.cpp
     dinput8.def
 )
 
@@ -37,6 +39,7 @@ endif()
 target_link_libraries(dinput8 PRIVATE
     "${MINHOOK_ROOT}/libMinHook.x86.lib"
     ws2_32
+    psapi
     user32
     kernel32
     shell32
@@ -44,5 +47,37 @@ target_link_libraries(dinput8 PRIVATE
 
 set_target_properties(dinput8 PROPERTIES
     OUTPUT_NAME "dinput8"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
+# Standalone 32-bit x86 4-player UDP loopback & EntityId test harness
+add_executable(fc3_net_test
+    tests/fc3_net_test.cpp
+    src/config.cpp
+    src/coop_net.cpp
+)
+
+target_include_directories(fc3_net_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_compile_definitions(fc3_net_test PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    _CRT_SECURE_NO_WARNINGS
+)
+
+if(MSVC)
+    target_compile_options(fc3_net_test PRIVATE /W3 /MT /EHsc)
+endif()
+
+target_link_libraries(fc3_net_test PRIVATE
+    ws2_32
+    user32
+    kernel32
+    shell32
+)
+
+set_target_properties(fc3_net_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

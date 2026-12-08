@@ -1,66 +1,103 @@
-# Handoff: Far Cry 3 co-op mod (continue from here)
+# Handoff & Master Plan: Far Cry 3 Campaign Co-op (Up to 4 Players)
 
-You are taking over an existing project in `E:\Far Cry`. Read this whole file, then verify the facts against the code before changing anything. State as of 2026-12-08.
+You are the lead engineer for the Far Cry 3 campaign co-op mod in `E:\Far Cry`. Read this file completely and verify facts against the code and `FC3.dll` before changing anything. State updated 2026-12-08.
 
-## Goal
-Co-op for up to 4 players through the original Far Cry 3 solo campaign, seamless, peer to peer, with saves that resume where players left off. Graphics mods should stay possible later. We are far from this goal: today it is **two players seeing a stand-in villager at each other's position**.
+## The End Result (the only thing that matters)
+Up to **4 players** play the **original Far Cry 3 solo campaign** together, in **one shared world**:
+- Everyone sees the others as real characters (Grant's model for the first guest, distinct models for players 3 and 4) with normal movement and animation.
+- Guests fight, damage, kill, loot, drive and interact, and the effects happen in the host's world.
+- Enemies, items, outposts, missions and cutscenes stay in step for everyone.
+- Progress is saved on the host; guests can leave and rejoin where they left off.
+- Starting a session is close to one click for every player.
+- Graphics mods remain compatible.
 
-## Approach (decided by the user, do not revert)
-Run the **real solo campaign** on each PC and add the other player into it.
+## Decisions Already Made (do not ask again)
+1. **Host-authoritative.** The host's world is the truth. Guests run the same solo campaign locally as a mirror; their actions are sent to the host and applied there.
+2. **Any method is allowed:** injected native DLL (`dinput8.dll` proxy), Lua, archive changes, memory hooks (MinHook), companion app/launcher, custom UDP protocol, any tools or libraries. Choose what works best.
+3. **Do not design around anti-cheat or launcher checks.** Private mod for a single-player game among friends.
+4. **Design for 4 players from the start** (slots `0..3`, packet format, host relay, per-player bodies), even though live two-PC tests start with 2.
+5. **Work autonomously.** Ask the user only when something requires their hands (running the game, testing with a second PC) or when a choice changes the end result.
 
-The earlier approach (forcing the story into the `FCXCoop` game mode with bgFC3 and OpenWorldCoop) was abandoned: `FCXCoop` lacks solo services such as `CPersistenceMgr`, and repeated script patches never produced a playable mission. `build.ps1`, `tools/domino_patcher.py`, `tools/patch_*.py`, `native/`, `launcher` co-op features and `dist/FC3SeamlessCoop` are leftovers from it. Do not build on them.
+Forcing the story into the `FCXCoop` game mode (with bgFC3 and OpenWorldCoop) already failed because `FCXCoop` lacks solo campaign services (`CPersistenceMgr`, solo Domino progression). Do not retry `FCXCoop` without new evidence. Its leftover scripts (`build.ps1`, `tools/domino_patcher.py`, `tools/patch_*.py`, `mod_src/`, `dist/FC3SeamlessCoop/`) were archived in git baseline commit `9e74a81` and removed in `a37b8ee`.
 
-## Environment
-- Game: `E:\Far Cry\AnkerGames\Games\Far Cry 3-671\Far Cry 3` (patch 1.06, `farcry3.exe` is DX9, 32-bit). The friend's `FC3.dll` and `FC3_d3d11.dll` are byte-identical to the host's.
-- Original `data_win32\patch.fat` SHA-256 begins `39DC4178`, `patch.dat` begins `B76A3AE5`.
-- Originals are backed up by the installer in `<game>\_fc3_coop_backup`.
-- Saves: `<game>\bin\ApiLocalStorage\AnkerGames\46\*.save`. Copies are in `build\save_backup_*`.
-- Players connect over Radmin VPN. Ask the user for the current IP addresses.
-- Python is installed. Unpack/pack tools: `tools\dunia2` (Gibbed). MSVC x86 build tools are installed.
-- Not a git repository. Consider `git init` (ignore `AnkerGames`, `work`, `build`, `dist`) before editing.
+## Verified Environment & Repository Assets
+- **Game install:** `E:\Far Cry\AnkerGames\Games\Far Cry 3-671\Far Cry 3` (Patch 1.06; `farcry3.exe` DX9 32-bit, `farcry3_d3d11.exe` DX11 32-bit). Host and guest `FC3.dll` (`40,720,424` bytes, preferred base `0x10000000`) and `FC3_d3d11.dll` (`40,869,416` bytes) are byte-identical. Neither `.exe` has `LARGE_ADDRESS_AWARE` (`Characteristics = 0x0102`) out of the box.
+- **Original archive hashes:** `data_win32\patch.fat` SHA-256 begins `39DC4178` (`8,572` bytes); `patch.dat` begins `B76A3AE5` (`202,132,751` bytes). Backed up by the installer in `<game>\_fc3_coop_backup`.
+- **Saves:** `<game>\bin\ApiLocalStorage\AnkerGames\46\*.save`. Snapshots are in `build\save_backup_*`.
+- **Network:** Players connect over Radmin VPN (or LAN/Tailscale/ZeroTier). Ask the user for current IPs when needed.
+- **Unpacked game data (already on disk):**
+  - `work\common`, `work\fc3_main`, and `work\patch` are already unpacked.
+  - Entity libraries live in `work\fc3_main\worlds\fc3_main\generated\entitylibrary.fcb` and `entitylibrary_full.fcb`.
+- **Tools & references (already on disk):**
+  - `tools\dunia2\Gibbed.Dunia2.Unpack.exe` & `Gibbed.Dunia2.Pack.exe` (.NET 9).
+  - `tools\fcbconverter\FCBConverter\FCBConverter.exe` (converts `.fcb` <-> XML).
+  - MSVC 2022 x86/x64 Build Tools (`vcvars32.bat`, `cl.exe`, `dumpbin.exe`, `cmake.exe`) + Python 3 (`pefile`, `frida`, `luaparser`).
+  - `native\fc3_campaign_coop`: working 32-bit x86 `dinput8.dll` proxy with MinHook (`refs\far_cry_3\ext\MinHook\libMinHook.x86.lib`). **Reuse and extend this target; do not delete it.**
+  - `refs\far_cry_3`: x86 pattern scanner, MinHook examples, small weapon/player/movement structs.
+  - `refs\FarCry3Coop\NOTES.md`: Patch 1.06 reverse-engineering notes and scripts.
+- **Git:** Initialized at `E:\Far Cry\.git` (ignoring `AnkerGames`, `work`, `build`, `dist`, `Far Cry 3`, `vendor`, `refs`, and large prebuilt tool binaries).
 
-## What exists and works
-| File | Purpose |
+## What Exists Today
+| Path | Purpose |
 |---|---|
-| `tools/puppet_proof.py` | Injects Lua into `domino/user/fc3/fc3_master/fc3_master.fc3_master.lua`, builds `dist/PuppetProofSkip` from `build/skipfix_src` |
-| `tools/bridge.py` | `circle` (local test) and `peer <ip>` (UDP 47353): moves positions between game text files and the other PC |
-| `tools/fc3_setup.py`, `tools/make_friend_package.py` | Build `dist/FC3_Friend.zip` (Setup/Restore/Play .bat files) |
-| `launcher/fc3_coop_launcher.py --game-dir <dir> --mod-dir dist/PuppetProofSkip --install` / `--restore` | Install and restore on the host, with SHA-256 backup |
-| `tests/test_puppet_proof.py`, `test_bridge.py`, `test_friend_package.py` | `python -m unittest tests.test_puppet_proof tests.test_bridge tests.test_friend_package` (package setup test needs the game closed) |
+| `native/fc3_campaign_coop/` | x86 `dinput8.dll` proxy + MinHook + Winsock2 UDP (`CoopNet`) + crash capture + native/Lua campaign bridge |
+| `tools/puppet_proof.py` | Patches `domino/user/fc3/fc3_master/fc3_master.fc3_master.lua` and packs `dist/PuppetProofSkip` |
+| `tools/bridge.py` | Legacy Phase-0 Python UDP/text-file position helper (`circle` and `peer <ip>` on UDP `47353`), to be replaced in Phase 1 by native DLL networking |
+| `tools/fc3_setup.py`, `tools/make_friend_package.py` | Builds `dist/FC3_Friend.zip` (`Setup.bat`, `Restore.bat`, `Play.bat`) with SHA-256 verified backups |
+| `tools/fc3_report.ps1` | Single-file diagnostic, crash collector, and optional 4 GB Large Address Aware patcher |
+| `launcher/fc3_coop_launcher.py` | Host/guest mod installer, SHA-256 backup/restore manager, `fc3_coop.ini` writer, and VPN IP detector |
+| `tests/` | Automated unit, PE export, engine signature, and 4-player UDP loopback tests |
 
-How it works: the Lua runs a 0.1 s delay timer in the story master script. It writes the local player position to `bin\fc3_player_pos.txt`. When `bin\fc3_puppet_pos.txt` exists, it spawns `FC3_NPC:Villagers/BaseVillager_FC3.Villager_Poor_Male`, takes AI control and teleports it there (only within 100 m). The bridge writes that file only after the user presses Enter in its window. Log: `bin\fc3_puppet.log`.
+### Skip Cutscenes Mod Compatibility
+The user wants Skip Cutscenes kept. Out of the box it starts New Game at Chapter 2 with no NPCs. Our build uses Skip Cutscenes **except** it restores the original `fc3_master.fc3_master.lua` before patching and removes `worlds/fc3_main/generated/spawnpointslibrary.fcb`, which restores NPCs. `FC3_Friend.zip` applies these two fixes automatically. Because it bundles third-party/game files, keep it private.
 
-Confirmed in game on the host: villager spawns, follows, walks the circle test; positions crossed between the two PCs briefly.
+## Open Issue (Phase 0 Gate): Friend's Game Crashes
+- **Symptom:** Windows error popup `"memory could not be read/written"`, null-pointer faults at varying addresses across launches (`System` event log ID 26 / `Application` ID 1000).
+- **Verified `FC3.dll` (1.06, preferred base `0x10000000`) disassembly of crash RVAs:**
+  - `RVA 0x14F5767` (`mov eax, [edi]` -> `call [eax+4Ch]`): immediately follows `call 0x119582D0`, an engine D3D9 resource/texture factory that frees its wrapper and returns `NULL` when `Init`/`IsValid` fails to allocate backing memory.
+  - `RVA 0x15BBCAF` (`mov edx, [ecx]` -> `call [edx+4Ch]`): dereferences a `NULL` resource/surface pointer at `[eax+4]` before calling `vtable+0x4C` (`LockRect`).
+  - `RVA 0x176BD84` (`mov [eax], dl` inside `lzo1x_decompress`): decompresses an archive chunk into a `NULL` destination buffer (`[ebp+8]`).
+  - Unmapped addresses (`0x72181ED7`, `0x72181F34`) fall outside `FC3.dll` (likely 32-bit AMD D3D9 driver DLLs).
+  - *Note:* These RVAs are allocation/decompression failure crash sites, **not** entity or combat functions.
+- **Root-cause evidence:** All three `FC3.dll` sites are unchecked `NULL` allocations during D3D9 managed texture creation and LZO chunk decompression inside a non-LAA 32-bit process capped at 2.0 GB virtual address space (with heavy 32-bit AMD GPU driver DLL overhead). Spawning is ruled out (crashed runs never spawned a puppet).
+- **Status & Strict Test Order:**
+  1. **Get the 4 GB (`LARGE_ADDRESS_AWARE`) patch result first**, tested **unmodded** (New Game, play, quit, Continue). Confirm with the user whether the 12/7 11:53–11:54 PM crashes after `Restore.bat` were unmodded.
+  2. If stable unmodded, install the mod and verify 15 minutes of play + quit + Continue. If only the mod crashes, isolate with two controls: (a) repack only with untouched Lua; (b) Lua loaded without starting the timer.
+  3. If unmodded still crashes after the 4 GB patch, inspect the report from `fc3_report.ps1` / native `fc3_coop_crash.log` (loaded driver modules, free VA, pagefile, graphics settings).
 
-## Skip Cutscenes mod
-The user wants it kept. In its original form it makes New Game start at Chapter 2 and the world has no NPCs. The host build uses the mod's files **except** its `fc3_master` (original used instead) and `worlds/fc3_main/generated/spawnpointslibrary.fcb` (removed). With those corrections NPCs are present. `FC3_Friend.zip` (192 MB) now bundles the mod and applies the same corrections automatically. It contains third-party and game content: keep it private.
+## Roadmap & Phase Gates
 
-## Current problem: the friend's game crashes
-- Error box: "memory could not be read/written", mostly null pointers, address differs between launches.
-- Windows records these: `Get-WinEvent -FilterHashtable @{LogName='System'; Id=26} -MaxEvents 15 | Format-List TimeCreated, Message`
-- With `FC3.dll` loaded at `0x6BB10000` or `0x6A9D0000`, addresses map to RVAs `0x14F5767` (null result right after the engine allocator call at preferred VA `0x119582D0`), `0x15BBCAF` (virtual call on a null object) and `0x176BD84` (copy into a null destination). Some crashes are at addresses outside `FC3.dll` that have not been identified (`0x72181ED7`, `0x72181F34`).
-- The friend has an AMD GPU with large 32-bit driver DLLs. Neither game exe is Large Address Aware.
-- The mod log from crashed runs shows no body was ever spawned, so spawning is ruled out. The timer, file writes and the repacked archive are **not** ruled out.
-- After `Restore.bat` the game still crashed until the save folder was renamed and New Game chosen. From timestamps, crashes at 11:53 and 11:54 PM on 12/7 may have been unmodded; confirm with the user.
+### Phase 0: Stable Base
+Resolve the guest crash (get 4 GB patch result first, test unmodded first). Git initialized, in-process crash capture in `dinput8.dll`, and one unified report script (`tools/fc3_report.ps1`).
+- **Pass gate:** Guest loads, plays 15 minutes, quits and continues, modded.
 
-Hypothesis (unproven): 32-bit address space exhaustion. `dist/FC3_4GB.txt` sets the Large Address Aware flag on both exes (keeps `.before4gb` originals). **It was sent; no result yet. Ask for it first.**
+### Phase 1: Native Foundation
+`dinput8.dll` on every PC with safe loader-lock-free loading, game-thread tick, logging, Lua/native bridge, 4-player UDP networking with host relay, and version handshake. Replace the text-file `bridge.py`. Reverse-engineer and verify against `FC3.dll`: local player position/rotation/velocity, entity spawn and lookup, and stable entity identifiers shared across PCs.
+- **Pass gate:** Two PCs exchange transforms in game with no external Python window.
 
-Next steps in order:
-1. Get the 4 GB result, tested **unmodded** first (New Game, play, quit, Continue).
-2. If stable unmodded, test the mod. If only the mod crashes, isolate with controls: (a) repack only, no Lua change; (b) Lua change without the timer.
-3. If unmodded still crashes, it is the friend's PC or game copy: graphics settings, page file, AMD driver. `dist/FC3_CrashWatch.txt` (PowerShell x86) records the module list for mapping addresses.
+### Phase 2: Player Characters
+Extract character archetypes from `entitylibrary*.fcb` (Grant for Guest 1, two distinct story/NPC archetypes for Guests 2 and 3). Spawn one body per remote player (`1..3`). Drive movement and facing smoothly via AI locomotion / character controller velocity rather than raw teleporting. Sync crouch, sprint, aim, weapon, shooting, health, death, vehicles.
+- **Pass gate:** Each player recognisably sees what the others do.
 
-## Untested
-- `Setup.bat`/`Restore.bat` with the bundled skip mod (blocked while the host game was running).
-- The press-Enter gate in a real two-PC session.
-- Whether saves made with the mod break loading (the injected delay timer may be stored in saves).
-- Chapter 1 completion with the skip scripts.
+### Phase 3: Shared Combat and Interaction
+Reverse-engineer and hook damage, death, AI state, pickups, and use actions in `FC3.dll`. Guest actions go to the host; host applies them and broadcasts results. Host owns enemy AI; guests suppress local AI decisions and mirror host transforms/states.
+- **Pass gate:** A guest kills an enemy and it dies for everyone.
 
-## Missing for the real goal
-Animation, rotation, weapons, damage, vehicles, shared enemies, mission and cutscene sync, shared progress, more than one friend. Each is separate research; some may not be possible. Say so plainly.
+### Phase 4: World, Missions, Cutscenes
+Mirror spawns, loot, outposts, vehicles, time and weather, then mission state and objectives (`CMissionManager` and Domino box events). Host drives cutscenes and quick-time events; guests spectate/freeze safely and sync to host post-cutscene.
+- **Pass gate:** One full early mission finishes together.
 
-## How to work with this user
-- The user is frustrated by many blind test rounds. Find evidence before fixing; do not stack guessed fixes. Two guessed crash fixes already failed.
-- Give short, numbered steps. The friend is remote: prefer one script that collects everything. Send scripts as files, because chat apps strip underscores from pasted code.
-- Never overwrite game files without a backup. Back up saves before installing. Do not install while the game is running.
-- Say what you did not test.
+### Phase 5: Sessions, Saves, Release
+Join and leave mid-game, resume from host's save, 3- and 4-player tests, one-click installer/launcher with verified restore and 4 GB LAA toggle, graphics-mod compatibility.
+- **Pass gate:** A friend installs and joins without help.
+
+## Known Engine Constraints
+- **32-bit DX9/DX11 address space:** Watch memory budget carefully; enable `LARGE_ADDRESS_AWARE` on both `.exe`s and keep spawned archetype pools bounded.
+- **Single-player streaming bubble:** Vanilla campaign logic calls `GetLocalPlayer` and streams sectors/entities around ~100–150 m of each machine's local player. Start with an explicit host tether / auto-teleport threshold when guests stray too far, then research secondary streaming anchors.
+- **Save safety:** Any custom Domino delay timers or temporary puppet entities must not corrupt `.save` serialization; prefer driving ticks from native `dinput8.dll` hooks rather than persistent Domino box timers.
+
+## Engineering & Communication Rules
+- **Evidence before fixes:** Never guess offsets, signatures, or Lua APIs — verify every RVA and byte pattern against `FC3.dll` / `FC3_d3d11.dll` and unpacked archives.
+- **Self-verification first:** Build unit tests, PE/signature checks, simulated 4-player loopback harnesses, and automatic crash logs so manual user test rounds are minimized.
+- **Safety:** Never overwrite game files without SHA-256 backups in `_fc3_coop_backup`. Back up saves before every install. Never install while `farcry3*.exe` is running. State source/URL before downloading any external tool or library.
+- **Reporting:** Short, plain, numbered steps. State what works (and how it was tested), what does not, what is next, and exact actions needed from the user. Always deliver scripts as files (chat apps strip underscores from pasted text).

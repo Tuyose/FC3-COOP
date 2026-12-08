@@ -6,21 +6,22 @@ namespace fc3coop {
 
 struct Config {
     bool enabled = true;
-    bool redirect_to_fc3_main = true;
-    bool skip_coop_loadout = true;
     bool is_host = true;
     bool loopback_mode = false;
     bool debug_log = true;
-    uint16_t sync_port = 9010;
+    bool legacy_fcxcoop_patches = false; // Off by default: we run the real solo campaign
+    uint16_t sync_port = 47353;          // Matches existing firewall port
     uint8_t max_players = 4;
+    float tether_radius_m = 110.0f;      // Solo streaming bubble safety threshold
     std::string host_ip = "127.0.0.1";
     std::string player_name = "Player";
 };
 
 Config load_config(const std::wstring& dll_dir);
-void log_init(bool enabled);
+void log_init(const std::wstring& dll_dir, bool enabled);
 void log_msg(const char* fmt, ...);
 void log_close();
 std::wstring get_appdata_dir();
+std::wstring get_log_path();
 
 } // namespace fc3coop

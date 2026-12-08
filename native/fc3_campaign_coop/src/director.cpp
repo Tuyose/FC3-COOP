@@ -39,6 +39,20 @@ void Director::stop() {
 void Director::on_packet(const PacketHeader& hdr, const uint8_t* payload, size_t len) {
     const auto type = static_cast<PacketType>(hdr.type);
     switch (type) {
+    case PacketType::PlayerTransform:
+        if (len >= sizeof(PlayerTransformPayload)) {
+            PlayerTransformPayload tf{};
+            std::memcpy(&tf, payload, sizeof(tf));
+            if (tf.slot == 0 && (tf.flags & PTF_LOADED)) {
+                std::lock_guard<std::mutex> lock(mtx_);
+                last_host_pos_.x = tf.pos[0];
+                last_host_pos_.y = tf.pos[1];
+                last_host_pos_.z = tf.pos[2];
+                last_host_pos_.yaw = tf.angles[2];
+                has_host_pos_ = true;
+            }
+        }
+        break;
     case PacketType::TetherPos:
         if (len >= sizeof(TetherPayload)) {
             std::lock_guard<std::mutex> lock(mtx_);
