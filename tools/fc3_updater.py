@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.2.2"
 GITHUB_REPO = "sockmilk1/FC3-Campaign-Coop"
 EXE_ASSET_NAME = "FC3_Campaign_Coop.exe"
 CHECKSUM_ASSET_NAME = "SHA256SUMS.txt"

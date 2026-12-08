@@ -30,8 +30,12 @@ if str(HERE) not in sys.path:
 import fc3_setup  # noqa: E402
 import fc3_updater  # noqa: E402
 
+EXE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else HERE
+
 CANDIDATES = (
+    EXE_DIR.parent / "AnkerGames/Games/Far Cry 3-671/Far Cry 3",
     HERE.parent / "AnkerGames/Games/Far Cry 3-671/Far Cry 3",
+    Path(r"E:\Far Cry\AnkerGames\Games\Far Cry 3-671\Far Cry 3"),
     Path(r"C:\Program Files (x86)\Steam\steamapps\common\Far Cry 3"),
     Path(r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\Far Cry 3"),
     Path(r"D:\SteamLibrary\steamapps\common\Far Cry 3"),
@@ -76,7 +80,10 @@ class App(tk.Tk):
         self.geometry("780x690")
         self.minsize(720, 640)
         cfg = fc3_setup.load_config()
-        self.game_var = tk.StringVar(value=cfg.get("game_dir", self.autodetect()))
+        saved_dir = cfg.get("game_dir", "")
+        if not saved_dir or not looks_like_game(Path(saved_dir)):
+            saved_dir = self.autodetect()
+        self.game_var = tk.StringVar(value=saved_dir)
         self.name_var = tk.StringVar(value=cfg.get("player_name", os.environ.get("USERNAME", "Player")))
         self.role_var = tk.StringVar(value="host" if cfg.get("role") == "host" else "join")
         host_ip = cfg.get("host_ip", "")
