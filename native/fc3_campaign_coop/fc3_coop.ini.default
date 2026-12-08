@@ -1,0 +1,15 @@
+[General]
+PlayerName=Player
+DebugLog=1
+
+[CampaignCoop]
+Enabled=1
+RedirectToFc3Main=1
+SkipCoopLoadout=1
+
+[Network]
+IsHost=1
+HostIP=127.0.0.1
+SyncPort=9010
+MaxPlayers=4
+LoopbackMode=0

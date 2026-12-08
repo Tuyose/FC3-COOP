@@ -1,0 +1,25 @@
+# Game installs and extracted third-party game archives
+/AnkerGames/
+/Far Cry 3/
+/readme.txt
+/vendor/
+
+# Unpacked game data, build scratch, and output distributions
+/work/
+/build/
+/dist/
+
+# Cloned reference repos and large prebuilt external tool binaries
+/refs/
+/tools/dunia2/
+/tools/dunia2_build/
+/tools/fcbconverter/
+/tools/FCBConverter.zip
+/tools/ghidra/
+
+# Python / C++ runtime & local config artifacts
+__pycache__/
+*.py[cod]
+*.log
+*.dmp
+/launcher/config.json
