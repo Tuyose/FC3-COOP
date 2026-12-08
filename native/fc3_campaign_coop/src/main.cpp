@@ -7,6 +7,8 @@
 #include <MinHook.h>
 #include <windows.h>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -36,6 +38,94 @@ PFN_DllGetClassObject g_pDllGetClassObject = nullptr;
 PFN_DllRegisterServer g_pDllRegisterServer = nullptr;
 PFN_DllUnregisterServer g_pDllUnregisterServer = nullptr;
 PFN_GetdfDIJoystick g_pGetdfDIJoystick = nullptr;
+
+// Multi-instance testing hooks (opt-in via FC3_COOP_MULTI_INSTANCE=1)
+using PFN_CreateMutexA = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, LPCSTR);
+using PFN_OpenMutexA = HANDLE(WINAPI*)(DWORD, BOOL, LPCSTR);
+using PFN_CreateMutexW = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR);
+using PFN_OpenMutexW = HANDLE(WINAPI*)(DWORD, BOOL, LPCWSTR);
+
+PFN_CreateMutexA g_orig_CreateMutexA = nullptr;
+PFN_OpenMutexA g_orig_OpenMutexA = nullptr;
+PFN_CreateMutexW g_orig_CreateMutexW = nullptr;
+PFN_OpenMutexW g_orig_OpenMutexW = nullptr;
+
+bool is_fc3_instance_mutex_a(LPCSTR name) {
+    if (!name) return false;
+    return (std::strstr(name, "FarCry3") != nullptr) || (std::strstr(name, "UbisoftMontreal_FarCry") != nullptr);
+}
+
+bool is_fc3_instance_mutex_w(LPCWSTR name) {
+    if (!name) return false;
+    return (std::wcsstr(name, L"FarCry3") != nullptr) || (std::wcsstr(name, L"UbisoftMontreal_FarCry") != nullptr);
+}
+
+HANDLE WINAPI detour_CreateMutexA(LPSECURITY_ATTRIBUTES sa, BOOL init_owner, LPCSTR name) {
+    if (is_fc3_instance_mutex_a(name)) {
+        char unique_name[256] = {};
+        std::snprintf(unique_name, sizeof(unique_name), "%s_pid%lu", name, GetCurrentProcessId());
+        return g_orig_CreateMutexA(sa, init_owner, unique_name);
+    }
+    return g_orig_CreateMutexA(sa, init_owner, name);
+}
+
+HANDLE WINAPI detour_OpenMutexA(DWORD access, BOOL inherit, LPCSTR name) {
+    if (is_fc3_instance_mutex_a(name)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    return g_orig_OpenMutexA(access, inherit, name);
+}
+
+HANDLE WINAPI detour_CreateMutexW(LPSECURITY_ATTRIBUTES sa, BOOL init_owner, LPCWSTR name) {
+    if (is_fc3_instance_mutex_w(name)) {
+        wchar_t unique_name[256] = {};
+        _snwprintf(unique_name, 255, L"%s_pid%lu", name, GetCurrentProcessId());
+        return g_orig_CreateMutexW(sa, init_owner, unique_name);
+    }
+    return g_orig_CreateMutexW(sa, init_owner, name);
+}
+
+HANDLE WINAPI detour_OpenMutexW(DWORD access, BOOL inherit, LPCWSTR name) {
+    if (is_fc3_instance_mutex_w(name)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    return g_orig_OpenMutexW(access, inherit, name);
+}
+
+void install_multi_instance_hooks() {
+    const char* env = std::getenv("FC3_COOP_MULTI_INSTANCE");
+    if (!env || std::atoi(env) == 0) return;
+
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return;
+    if (auto p = GetProcAddress(k32, "CreateMutexA")) {
+        if (MH_CreateHook(reinterpret_cast<void*>(p), reinterpret_cast<void*>(&detour_CreateMutexA),
+                          reinterpret_cast<void**>(&g_orig_CreateMutexA)) == MH_OK) {
+            MH_EnableHook(reinterpret_cast<void*>(p));
+        }
+    }
+    if (auto p = GetProcAddress(k32, "OpenMutexA")) {
+        if (MH_CreateHook(reinterpret_cast<void*>(p), reinterpret_cast<void*>(&detour_OpenMutexA),
+                          reinterpret_cast<void**>(&g_orig_OpenMutexA)) == MH_OK) {
+            MH_EnableHook(reinterpret_cast<void*>(p));
+        }
+    }
+    if (auto p = GetProcAddress(k32, "CreateMutexW")) {
+        if (MH_CreateHook(reinterpret_cast<void*>(p), reinterpret_cast<void*>(&detour_CreateMutexW),
+                          reinterpret_cast<void**>(&g_orig_CreateMutexW)) == MH_OK) {
+            MH_EnableHook(reinterpret_cast<void*>(p));
+        }
+    }
+    if (auto p = GetProcAddress(k32, "OpenMutexW")) {
+        if (MH_CreateHook(reinterpret_cast<void*>(p), reinterpret_cast<void*>(&detour_OpenMutexW),
+                          reinterpret_cast<void**>(&g_orig_OpenMutexW)) == MH_OK) {
+            MH_EnableHook(reinterpret_cast<void*>(p));
+        }
+    }
+    fc3coop::log_msg("[Init] Multi-instance mutex bypass active (FC3_COOP_MULTI_INSTANCE=1, pid=%lu).", GetCurrentProcessId());
+}
 
 FARPROC resolve_dinput_export(const char* name, WORD ordinal) {
     FARPROC p = GetProcAddress(g_real_dinput8, name);
@@ -102,6 +192,7 @@ DWORD WINAPI init_worker(LPVOID) {
         return 1;
     }
     fc3coop::log_msg("[Init] MinHook initialized.");
+    install_multi_instance_hooks();
 
     // Wait up to 30 s for FC3.dll (DX9) or FC3_d3d11.dll (DX11) to load
     HMODULE engine_mod = nullptr;
