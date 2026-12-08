@@ -274,23 +274,15 @@ end;
 
 function FC3Coop_HookCutscenes()
     if (FC3CoopRT.csHooked or GetSequenceManager == nil) then return; end;
-    local ok, sm = pcall(GetSequenceManager);
-    if (not ok or sm == nil) then return; end;
     FC3CoopRT.csHooked = true;
+    local ok, sm = pcall(GetSequenceManager);
+    if (not ok or type(sm) ~= "table") then return; end;
     local o1 = sm.StartCinematicSequenceWithMetaId;
     if (type(o1) == "function") then
         sm.StartCinematicSequenceWithMetaId = function(self, meta, ent, seq)
             FC3CoopRT.csEnt = ent;
             FC3CoopRT.csSeq = seq;
             return o1(self, meta, ent, seq);
-        end;
-    end;
-    local o2 = sm.StartCinematicSequenceFromBeginningWithMetaId;
-    if (type(o2) == "function") then
-        sm.StartCinematicSequenceFromBeginningWithMetaId = function(self, meta, ent, seq)
-            FC3CoopRT.csEnt = ent;
-            FC3CoopRT.csSeq = seq;
-            return o2(self, meta, ent, seq);
         end;
     end;
 end;
@@ -360,7 +352,6 @@ function FC3Coop_AcquirePeer(slot, p, ent)
     local ok, res = pcall(function() return CAPI_AI.AcquireControl(ent, true); end);
     p.acquired = ok and res == true;
     if (p.acquired) then
-        pcall(function() CAPI_Pawn.ShutdownGOSM(ent); end);
         FC3Coop_Log("Slot " .. slot .. " body loaded & AI control acquired");
     end;
 end;
@@ -372,7 +363,6 @@ function FC3Coop_SyncPeer(slot, p, pos, rot)
         p.unloaded = 0;
         FC3Coop_AcquirePeer(slot, p, ent);
         CAPI_Entity.SetEntityPositionVec3(ent, pos);
-        CAPI_Entity.SetEntityAngles(ent, rot);
     elseif (ent ~= nil) then
         p.unloaded = p.unloaded + 1;
         if (p.unloaded >= 100) then
