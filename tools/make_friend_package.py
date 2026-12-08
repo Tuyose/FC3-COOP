@@ -22,6 +22,14 @@ if errorlevel 1 echo Something went wrong, read the message above. Is Python 3 i
 pause
 """
 
+GUI_BAT = """@echo off
+cd /d "%~dp0"
+where pyw >nul 2>nul && (start "" pyw -3 fc3_coop_gui.pyw & exit /b)
+where pythonw >nul 2>nul && (start "" pythonw fc3_coop_gui.pyw & exit /b)
+echo Python 3 was not found. Install it from python.org and run this again.
+pause
+"""
+
 REPORT_BAT = """@echo off
 cd /d "%~dp0"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0FC3_Report.ps1"
@@ -37,22 +45,18 @@ do not share this zip publicly.
 1. Install Python 3 from python.org (if not already installed).
 2. Install the .NET 9 Runtime (x64) from dotnet.microsoft.com (if not already installed).
 3. Extract this whole zip to a normal folder (do not run from inside the zip).
-4. Close Far Cry 3 completely, run Setup.bat, and paste your Far Cry 3 game folder
-   (the folder containing bin and data_win32).
-   - Setup automatically backs up your save games to _fc3_save_backups,
-     backs up original game files, enables the 4 GB crash fix, and installs the co-op DLL.
-5. Connect to the same Radmin VPN / Tailscale / ZeroTier / LAN network.
-6. Allow UDP port 47353 in Windows Firewall (Private / VPN only - never forward to the internet).
-7. Run Play.bat:
-   - Host types 'host'.
-   - Guests (players 2-4) type 'join' and enter the Host's VPN/LAN IP.
-   - Far Cry 3 launches directly. No background Python window needs to stay open!
-8. Load into the solo campaign on each PC:
-   - Press F9 on a Guest PC at any time to teleport directly beside the Host.
-   - Press F10 to write connection status to bin\\fc3_coop.log.
+4. Close Far Cry 3 and double-click FC3_Coop.bat. This opens the co-op window:
+   a. Pick your Far Cry 3 folder (found automatically if possible).
+   b. Click Install / Update (backs up saves and original files, enables the 4 GB fix).
+   c. Host: choose Host and give friends the IP shown. Friends: choose Join a friend and enter that IP.
+   d. Click Launch Far Cry 3, then load the solo campaign.
+   The old Setup.bat / Play.bat / Restore.bat still work as a text-mode fallback.
+5. Connect to the same Radmin VPN / Tailscale / ZeroTier / LAN network and allow UDP port 47353
+   in Windows Firewall (Private / VPN only - never forward it to the internet).
+6. In game: F9 on a guest teleports beside the host; F10 writes status to bin\\fc3_coop.log.
 
-Diagnostics: run Report.bat to save Desktop\\fc3_report.txt.
-Undo / Uninstall: close the game, run Restore.bat, and type y.
+Help: the window has Collect report, Open co-op log, and Open save backups buttons.
+Undo: close the game and click Restore originals (or run Restore.bat).
 
 Archive tools are Gibbed.Dunia2 by Rick (gibbed), see GIBBED_LICENSE.txt.
 """
@@ -64,8 +68,9 @@ def build() -> Path:
     if PACKAGE.exists():
         shutil.rmtree(PACKAGE)
     PACKAGE.mkdir(parents=True)
-    for name in ("puppet_proof.py", "bridge.py", "fc3_setup.py"):
+    for name in ("puppet_proof.py", "bridge.py", "fc3_setup.py", "fc3_coop_gui.pyw"):
         shutil.copy2(ROOT / "tools" / name, PACKAGE / name)
+    (PACKAGE / "FC3_Coop.bat").write_text(GUI_BAT, encoding="ascii", newline="\r\n")
     shutil.copy2(NATIVE_DLL, PACKAGE / "dinput8.dll")
     shutil.copy2(ROOT / "tools/fc3_report.ps1", PACKAGE / "FC3_Report.ps1")
     # "Far Cry 3.json" holds this PC's absolute path (the tool recreates it); pdb files are not needed.

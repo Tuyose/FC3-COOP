@@ -348,6 +348,11 @@ def restore(game: Path) -> None:
         if not answer:
             sys.exit("Cancelled, nothing was changed.")
         game = Path(answer)
+    restore_game(game)
+
+
+def restore_game(game: Path) -> None:
+    """Non-interactive restore (used by Restore.bat after confirmation and by the GUI)."""
     check_game_closed()
     manifest = load_manifest(game)
     if not manifest["backed_up"] and not manifest["added"]:
@@ -391,7 +396,16 @@ def play(game: Path) -> None:
     else:
         host_ip = "127.0.0.1"
 
-    save_config(player_name=name, role=role_raw, host_ip=host_ip)
+    launch_game(game, name, is_host, host_ip)
+
+
+def launch_game(game: Path, name: str, is_host: bool, host_ip: str) -> None:
+    """Write fc3_coop.ini and start the game (used by Play.bat and the GUI)."""
+    check_game_dir(game)
+    check_game_closed()
+    if is_host:
+        host_ip = "127.0.0.1"
+    save_config(player_name=name, role="host" if is_host else "join", host_ip=host_ip)
     write_coop_ini(game, is_host=is_host, host_ip=host_ip, player_name=name)
     print(f"Configured bin\\fc3_coop.ini ({'HOST' if is_host else 'GUEST -> ' + host_ip}, UDP {DEFAULT_PORT}).")
 
