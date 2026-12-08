@@ -265,8 +265,8 @@ FC3CoopRT = FC3CoopRT or { peers = {}, ticks = 0, csHooked = false, evHooked = f
 
 FC3CoopRT.archetypes = {
     [0] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
-    [1] = "FC3_NPC:Companions/BaseCompanion_FC3.WIL_050_Olivier",
-    [2] = "FC3_NPC:Merc/BaseMerc_FC3.Rebel_Assaulter.Rebel_Assaulter_Allied",
+    [1] = "FC3_NPC:Merc/BaseMerc_FC3.Rebel_Assaulter.Rebel_Assaulter_Allied",
+    [2] = "FC3_NPC:Companions/BaseCompanion_FC3.SAM_015_Sam",
     [3] = "FC3_NPC:Villagers/BaseVillager_FC3.Villager_Poor_Male",
 };
 
@@ -466,22 +466,9 @@ end;
 
 const char* const kCoopBootstrapLua2 = R"LUA(
 function FC3Coop_SyncAnim(slot, p, ent)
-    local fl, spd = DoConsoleCommand("__coop:peer_anim:" .. slot);
-    if (fl == nil or CAPI_Pawn == nil) then return; end;
-    local spr = (spd ~= nil and spd > 4.2);
-    if (spr ~= p.sprint) then
-        p.sprint = spr;
-        if (CAPI_Pawn.SetPMSValueBool ~= nil) then
-            pcall(CAPI_Pawn.SetPMSValueBool, ent, "Sprint", spr);
-        end;
-    end;
-    local jmp = (math.floor(fl / 128) % 2 == 1);
-    if (jmp ~= p.jump) then
-        p.jump = jmp;
-        if (CAPI_Pawn.SetPMSValueBool ~= nil) then
-            pcall(CAPI_Pawn.SetPMSValueBool, ent, "Jump", jmp);
-        end;
-    end;
+    if (not p.acquired or CAPI_Pawn == nil) then return; end;
+    local fl = DoConsoleCommand("__coop:peer_anim:" .. slot);
+    if (fl == nil) then return; end;
     local firing = (math.floor(fl / 16) % 2 == 1);
     if (firing and not p.firing and CAPI_Pawn.ShotWeapon ~= nil) then
         pcall(CAPI_Pawn.ShotWeapon, ent);
