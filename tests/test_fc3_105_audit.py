@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import audit_fc3_build  # noqa: E402
 import discover_fc3_105_profile  # noqa: E402
+import audit_fc3_105_lua_abi  # noqa: E402
 
 
 GAME_DIR = Path(r"C:\Far Cry 3 Remastered")
@@ -48,6 +49,13 @@ class TestFc3CandidateAudit(unittest.TestCase):
             candidates = result["modules"][relative]["nearby_callback_candidates"]
             for name in ("DoConsoleCommand", "GetEntityPosition", "GetEntityAngles"):
                 self.assertEqual(len(candidates[name]), 1, (relative, name))
+
+    def test_dx9_lua_load_and_protected_call_path_is_verified(self) -> None:
+        result = audit_fc3_105_lua_abi.audit(GAME_DIR)
+        self.assertTrue(result["verified"], result)
+        self.assertEqual(result["rvas"]["luaD_protectedparser"], "0x0028A256")
+        self.assertEqual(result["rvas"]["luaD_pcall"], "0x0028A1C8")
+        self.assertEqual(result["rvas"]["f_call"], "0x00289D03")
 
 
 if __name__ == "__main__":

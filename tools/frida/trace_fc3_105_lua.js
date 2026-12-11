@@ -18,6 +18,10 @@ if (!mod) {
               lua_pushnumber: 0x00272A34,
               lua_pushstring: 0x00272AB2,
               getS: 0x002765FD,
+              lua_load: 0x00273148,
+              luaD_protectedparser: 0x0028A256,
+              luaD_pcall: 0x0028A1C8,
+              f_call: 0x00289D03,
           };
 
     console.log(`[+] ${mod.name} @ ${mod.base} (size 0x${mod.size.toString(16)})`);

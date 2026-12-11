@@ -156,10 +156,25 @@ confirmed live calls to the helper candidates above:
 The live `lua_pushstring` prologue is a normal x86 cdecl function. The existing
 1.06 helper wrapper that places `L` in `ESI` must therefore remain 1.06-only; a
 1.05 profile needs a separate cdecl wrapper and its own parser/call-path guard.
-The trace also observed active protected Lua call/parser activity in the loaded
-world, so the next discovery step is to identify the unique `luaD_pcall`, `f_call`,
-and protected-parser functions by call graph rather than by generic prologue alone.
+The generic prologue scan was rejected because it produced ordinary C++ false
+positives. Offline disassembly of the exact 1.05 DX9 Lua load path now verifies
+the following call graph:
 
-The native profile remains disabled until that call path, `CTimer::Update`, and the
-player/entity accessor ABI are all verified.
+| Function | DX9 RVA | Evidence |
+|---|---:|---|
+| `lua_load` | `0x00273148` | initializes the `ZIO` and calls the protected parser |
+| `getS` | `0x002765FD` | unique reader callback; consumes `LuaLoadS { s, size }` |
+| `luaD_protectedparser` | `0x0028A256` | called by `lua_load`; wraps parser execution in `luaD_pcall` |
+| `luaD_pcall` | `0x0028A1C8` | called from the protected parser with a `CallS` payload |
+| `f_call` | `0x00289D03` | pushed by the protected parser as the protected-call callback |
+
+The offline audit also verifies the direct edges `lua_load -> luaD_protectedparser`,
+`luaD_protectedparser -> luaD_pcall`, `luaD_protectedparser -> f_call`, and
+`luaL_loadbuffer -> getS` against the installed DX9 SHA-256. This establishes the
+1.05 parser ABI needed by the bridge, but it does not yet prove the `CTimer::Update`
+or player/entity accessor ABIs. The 1.05 native profile therefore remains disabled
+until those independent paths are verified.
+
+The native profile remains disabled until the independent `CTimer::Update` and
+player/entity accessor ABIs are verified.
 
