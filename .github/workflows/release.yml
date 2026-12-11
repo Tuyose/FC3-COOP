@@ -2,6 +2,9 @@ name: Build & Publish FC3_Campaign_Coop.exe
 
 on:
   push:
+    branches:
+      - master
+      - "fix/**"
     tags:
       - "v*"
   workflow_dispatch:
