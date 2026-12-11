@@ -1,8 +1,10 @@
 """Audit the verified Lua and timer ABI candidates in the FC3 1.05 DX9 binary.
 
-This is an offline, read-only PE check.  It deliberately audits only the Lua
-core path that has been established for the installed 1.05 candidate; it does
-not claim that the remaining native bridge addresses are ready to hook.
+This is an offline, read-only PE check.  It audits the established Lua path
+and records the native player/entity accessor wrappers found in the same
+1.05 DX9 image.  The native accessor result is static ABI evidence only; the
+runtime profile remains disabled until the accessors are exercised safely in
+the live story world.
 """
 from __future__ import annotations
 
@@ -32,6 +34,14 @@ LUA_RVAS = {
     "f_call": 0x00289D03,
 }
 
+# These wrappers use the 1.05 entity-id pair ABI: cdecl(out, id_low,
+# id_high).  They are deliberately separate from the 1.06 EngineRvaSet.
+NATIVE_RVAS = {
+    "get_local_player_id": 0x013230E8,
+    "get_entity_pos": 0x0134CF51,
+    "get_entity_angles": 0x0134CEE9,
+}
+
 PROLOGUES = {
     "ctimer_update": "55 8b ec 83 ec 0c 56 8b f1 ff 46 08",
     "lua_load": "55 8b ec 83 ec 14 83 7d 14 00",
@@ -41,6 +51,12 @@ PROLOGUES = {
     "luaD_protectedparser": "55 8b ec 83 ec 14 8b 45 0c 83",
     "luaD_pcall": "55 8b ec 51 51 53 56 8b 75 08",
     "f_call": "55 8b ec 53 56 57 8b 7d 0c ff 37",
+}
+
+NATIVE_PROLOGUES = {
+    "get_local_player_id": "55 8b ec 51 a1",
+    "get_entity_pos": "55 8b ec 51 51 8b 45 0c ff 75 08 89 45 f8",
+    "get_entity_angles": "55 8b ec 51 51 8b 45 0c ff 75 08 89 45 f8",
 }
 
 # The two public push helpers have compiler-dependent bytes immediately after
@@ -88,7 +104,9 @@ def audit(game_dir: Path) -> dict[str, object]:
         "expected_sha256": EXPECTED_SHA256,
         "verified": False,
         "rvas": {name: f"0x{rva:08X}" for name, rva in LUA_RVAS.items()},
+        "native_rvas": {name: f"0x{rva:08X}" for name, rva in NATIVE_RVAS.items()},
         "prologues": {},
+        "native_prologues": {},
         "call_edges": {},
     }
     if not path.is_file():
@@ -101,6 +119,16 @@ def audit(game_dir: Path) -> dict[str, object]:
             expected = bytes.fromhex(expected_hex)
             actual = read_rva(pe, LUA_RVAS[name], len(expected))
             prologues[name] = {
+                "expected": expected.hex(" "),
+                "actual": actual.hex(" "),
+                "match": actual == expected,
+            }
+
+        native_prologues: dict[str, object] = {}
+        for name, expected_hex in NATIVE_PROLOGUES.items():
+            expected = bytes.fromhex(expected_hex)
+            actual = read_rva(pe, NATIVE_RVAS[name], len(expected))
+            native_prologues[name] = {
                 "expected": expected.hex(" "),
                 "actual": actual.hex(" "),
                 "match": actual == expected,
@@ -145,6 +173,11 @@ def audit(game_dir: Path) -> dict[str, object]:
             edge["match"] = edge["target_rva"] == edge["expected_rva"]
 
         result["prologues"] = prologues
+        result["native_prologues"] = native_prologues
+        result["native_accessors_verified"] = (
+            result["sha256"] == EXPECTED_SHA256
+            and all(item["match"] for item in native_prologues.values())
+        )
         result["call_edges"] = edges
         result["verified"] = (
             result["sha256"] == EXPECTED_SHA256

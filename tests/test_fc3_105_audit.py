@@ -58,6 +58,13 @@ class TestFc3CandidateAudit(unittest.TestCase):
         self.assertEqual(result["rvas"]["luaD_pcall"], "0x0028A1C8")
         self.assertEqual(result["rvas"]["f_call"], "0x00289D03")
 
+    def test_dx9_native_player_and_entity_wrappers_have_expected_abi(self) -> None:
+        result = audit_fc3_105_lua_abi.audit(GAME_DIR)
+        self.assertTrue(result["native_accessors_verified"], result)
+        self.assertEqual(result["native_rvas"]["get_local_player_id"], "0x013230E8")
+        self.assertEqual(result["native_rvas"]["get_entity_pos"], "0x0134CF51")
+        self.assertEqual(result["native_rvas"]["get_entity_angles"], "0x0134CEE9")
+
 
 if __name__ == "__main__":
     unittest.main()

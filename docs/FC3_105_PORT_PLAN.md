@@ -198,3 +198,22 @@ delta field at `[this+0x48]` changed during the sample. This verifies both the
 The native profile remains disabled until the player/entity accessor ABIs are
 verified.
 
+## Player/entity accessor checkpoint
+
+Offline disassembly of the same DX9 image identifies the 1.05 cdecl wrappers
+below. All three use the entity-id pair order `(out, id_low, id_high)`; the
+angle wrapper also returns a `Vec3`:
+
+| Accessor | DX9 RVA | ABI evidence |
+|---|---:|---|
+| `GetLocalPlayerId` | `0x013230E8` | writes two dwords to the out pointer; begins with the relocated player-manager global load |
+| `GetEntityPosition` | `0x0134CF51` | forwards the id pair to the position component and fills three floats |
+| `GetEntityAngles` | `0x0134CEE9` | forwards the id pair to the angle component and fills three floats |
+
+The local-player wrapper was also called once in the loaded 1.05 story process
+without installing a hook. It returned the non-sentinel id pair
+`low=0x00009100`, `high=0xA8A665C7` (combined display form
+`0xA8A665C700009100`). Position and angle wrappers remain pending one clean
+story-world live call after the instrumentation restart; they are not yet
+enabled in the native profile.
+
