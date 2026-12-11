@@ -74,6 +74,11 @@ The audit is read-only with respect to the game directory.
 
 The first audit of `C:\Far Cry 3 Remastered` produced these core module identities:
 
+The existing installation auditor also reports `1.05 (Steam legacy multiplayer depot
+220241)` from the `2018-05-02` PE build marker. We still keep the native profile tied to
+the exact hashes below, because the folder name and timestamp alone are not sufficient
+to authorize hooks.
+
 | Module | Size | SHA-256 | 1.05 evidence |
 |---|---:|---|---|
 | `bin/FC3.dll` | 29,987,344 | `32fbb31887ff9743032971d1ffc48bd2d0d68b69dd5998a1fa4cdc3a411ecc6c` | DX9 module present |
