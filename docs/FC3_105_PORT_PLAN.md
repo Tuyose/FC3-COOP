@@ -129,3 +129,16 @@ name and its registration callback. They are not copied into `engine_bridge.cpp`
 the next check is to verify the callback stack contract and locate a safe Lua execution
 entry point for the exact 1.05 build.
 
+The binding callbacks also statically confirm the 1.05 Lua value layout used by the
+bridge (`L + 0x08` top pointer, 8-byte values, numeric tag `3`). The renderer-specific
+public helper candidates are:
+
+| Helper | DX9 RVA | DX11 RVA | Evidence |
+|---|---:|---:|---|
+| `lua_pushnumber` | `0x00272A34` | `0x00273397` | writes `L->top` value/tag and advances by 8 bytes |
+| `lua_pushstring` | `0x00272AB2` | `0x00273415` | computes string length and allocates a Lua string value |
+
+These helpers are ABI-compatible candidates for the future 1.05 profile. The protected
+parser and protected-call path are still missing; until those are identified, the
+embedded co-op bootstrap cannot be safely executed.
+
