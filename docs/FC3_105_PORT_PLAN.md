@@ -175,6 +175,13 @@ The offline audit also verifies the direct edges `lua_load -> luaD_protectedpars
 or player/entity accessor ABIs. The 1.05 native profile therefore remains disabled
 until those independent paths are verified.
 
+After restarting the game, a read-only live trace confirmed the same path in the
+actual 1.05 process: `lua_load` 1 call, `luaD_protectedparser` 1 call,
+`luaD_pcall` 3 calls, `f_call` 1 call, and `getS` 2 calls during the short
+startup sample. This removes the remaining uncertainty that the offline RVAs
+were only static lookalikes; the trace still did not install or execute the
+co-op bootstrap.
+
 The native profile remains disabled until the independent `CTimer::Update` and
 player/entity accessor ABIs are verified.
 
