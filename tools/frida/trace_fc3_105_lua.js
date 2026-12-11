@@ -15,6 +15,7 @@ if (!mod) {
               lua_pushstring: 0x00273415,
           }
         : {
+              ctimer_update: 0x00258A2D,
               lua_pushnumber: 0x00272A34,
               lua_pushstring: 0x00272AB2,
               getS: 0x002765FD,
