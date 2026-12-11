@@ -127,6 +127,10 @@ constexpr uint8_t kPrologueFc3_105Console[11]     = {0x55, 0x8B, 0xEC, 0x51, 0x5
 constexpr uint8_t kPrologueFc3_105Player[5]       = {0x55, 0x8B, 0xEC, 0x51, 0xA1};
 constexpr uint8_t kPrologueFc3_105Entity[14]      = {0x55, 0x8B, 0xEC, 0x51, 0x51, 0x8B, 0x45, 0x0C, 0xFF, 0x75, 0x08, 0x89, 0x45, 0xF8};
 constexpr uint8_t kPrologueFc3_105PushString[8]   = {0x55, 0x8B, 0xEC, 0x83, 0x7D, 0x0C, 0x00, 0x75};
+constexpr uint8_t kPrologueFc3_105Parser[10]      = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14, 0x8B, 0x45, 0x0C, 0x83};
+constexpr uint8_t kPrologueFc3_105GetS[10]        = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x0C, 0x8B, 0x48, 0x04, 0x85};
+constexpr uint8_t kPrologueFc3_105Pcall[10]       = {0x55, 0x8B, 0xEC, 0x51, 0x51, 0x53, 0x56, 0x8B, 0x75, 0x08};
+constexpr uint8_t kPrologueFc3_105FCall[10]       = {0x55, 0x8B, 0xEC, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x0C, 0xFF};
 
 bool verify_prologue(const ModuleRange& mod, uintptr_t rva, const uint8_t* expected, size_t len, const char* label) {
     if (rva + len > mod.size) {
@@ -1336,10 +1340,10 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
             verify_prologue(range, rvas.get_entity_pos, kPrologueFc3_105Entity, sizeof(kPrologueFc3_105Entity), "FC3 1.05 GetEntityPosition") &&
             verify_prologue(range, rvas.get_entity_angles, kPrologueFc3_105Entity, sizeof(kPrologueFc3_105Entity), "FC3 1.05 GetEntityAngles") &&
             verify_prologue(range, rvas.lua_pushstring_cdecl, kPrologueFc3_105PushString, sizeof(kPrologueFc3_105PushString), "FC3 1.05 lua_pushstring") &&
-            verify_prologue(range, rvas.lua_protectedparser, kPrologueLuaProtParser, sizeof(kPrologueLuaProtParser), "FC3 1.05 luaD_protectedparser") &&
-            verify_prologue(range, rvas.lua_getS, kPrologueLuaGetS, sizeof(kPrologueLuaGetS), "FC3 1.05 lua_getS") &&
-            verify_prologue(range, rvas.lua_pcall, kPrologueLuaPcall, sizeof(kPrologueLuaPcall), "FC3 1.05 luaD_pcall") &&
-            verify_prologue(range, rvas.lua_f_call, kPrologueLuaFCall, sizeof(kPrologueLuaFCall), "FC3 1.05 lua_f_call");
+            verify_prologue(range, rvas.lua_protectedparser, kPrologueFc3_105Parser, sizeof(kPrologueFc3_105Parser), "FC3 1.05 luaD_protectedparser") &&
+            verify_prologue(range, rvas.lua_getS, kPrologueFc3_105GetS, sizeof(kPrologueFc3_105GetS), "FC3 1.05 lua_getS") &&
+            verify_prologue(range, rvas.lua_pcall, kPrologueFc3_105Pcall, sizeof(kPrologueFc3_105Pcall), "FC3 1.05 luaD_pcall") &&
+            verify_prologue(range, rvas.lua_f_call, kPrologueFc3_105FCall, sizeof(kPrologueFc3_105FCall), "FC3 1.05 lua_f_call");
     } else {
         signatures_ok =
             verify_prologue(range, rvas.ctimer_update, kPrologueCTimerUpdate, sizeof(kPrologueCTimerUpdate), "CTimer::Update") &&
