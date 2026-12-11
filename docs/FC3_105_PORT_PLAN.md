@@ -142,3 +142,24 @@ These helpers are ABI-compatible candidates for the future 1.05 profile. The pro
 parser and protected-call path are still missing; until those are identified, the
 embedded co-op bootstrap cannot be safely executed.
 
+## Runtime trace checkpoint
+
+On the 1.05 DX9 runtime, with the campaign save loaded into a story world, Frida
+confirmed live calls to the helper candidates above:
+
+| Helper | Runtime address (DX9 base `0x6D6F0000`) | Calls observed | ABI evidence |
+|---|---:|---:|---|
+| `lua_pushnumber` | `0x6D962A34` (`RVA 0x00272A34`) | 43 in 13 s | `L` at `[ebp+0x08]`, number at `[ebp+0x0C]` |
+| `lua_pushstring` | `0x6D962AB2` (`RVA 0x00272AB2`) | 71 in 13 s | `L` at `[ebp+0x08]`, string at `[ebp+0x0C]` |
+| `getS` | `0x6D9665FD` (`RVA 0x002765FD`) | candidate hooked; no calls in sample | unique matching prologue |
+
+The live `lua_pushstring` prologue is a normal x86 cdecl function. The existing
+1.06 helper wrapper that places `L` in `ESI` must therefore remain 1.06-only; a
+1.05 profile needs a separate cdecl wrapper and its own parser/call-path guard.
+The trace also observed active protected Lua call/parser activity in the loaded
+world, so the next discovery step is to identify the unique `luaD_pcall`, `f_call`,
+and protected-parser functions by call graph rather than by generic prologue alone.
+
+The native profile remains disabled until that call path, `CTimer::Update`, and the
+player/entity accessor ABI are all verified.
+
