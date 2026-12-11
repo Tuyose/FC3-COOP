@@ -32,6 +32,9 @@ LUA_RVAS = {
     "luaD_protectedparser": 0x0028A256,
     "luaD_pcall": 0x0028A1C8,
     "f_call": 0x00289D03,
+    # Separate from the parser's protected-call callback above: this is the
+    # standard closure execution callback used by luaD_pcall after lua_load.
+    "lua_call_f": 0x00273041,
 }
 
 # These wrappers use the 1.05 entity-id pair ABI: cdecl(out, id_low,
@@ -51,6 +54,7 @@ PROLOGUES = {
     "luaD_protectedparser": "55 8b ec 83 ec 14 8b 45 0c 83",
     "luaD_pcall": "55 8b ec 51 51 53 56 8b 75 08",
     "f_call": "55 8b ec 53 56 57 8b 7d 0c ff 37",
+    "lua_call_f": "55 8b ec 8b 45 0c ff 70 04 ff",
 }
 
 NATIVE_PROLOGUES = {

@@ -166,7 +166,8 @@ the following call graph:
 | `getS` | `0x002765FD` | unique reader callback; consumes `LuaLoadS { s, size }` |
 | `luaD_protectedparser` | `0x0028A256` | called by `lua_load`; wraps parser execution in `luaD_pcall` |
 | `luaD_pcall` | `0x0028A1C8` | called from the protected parser with a `CallS` payload |
-| `f_call` | `0x00289D03` | pushed by the protected parser as the protected-call callback |
+| `f_call` | `0x00289D03` | pushed by the protected parser as its protected-call callback |
+| `lua_call_f` | `0x00273041` | standard closure-execution callback used after `lua_load` |
 
 The offline audit also verifies the direct edges `lua_load -> luaD_protectedparser`,
 `luaD_protectedparser -> luaD_pcall`, `luaD_protectedparser -> f_call`, and
@@ -176,11 +177,11 @@ or player/entity accessor ABIs. At that checkpoint the 1.05 native profile
 remained disabled until those independent paths were verified.
 
 After restarting the game, a read-only live trace confirmed the same path in the
-actual 1.05 process: `lua_load` 1 call, `luaD_protectedparser` 1 call,
-`luaD_pcall` 3 calls, `f_call` 1 call, and `getS` 2 calls during the short
-startup sample. This removes the remaining uncertainty that the offline RVAs
-were only static lookalikes; the trace still did not install or execute the
-co-op bootstrap.
+actual 1.05 process: `luaD_protectedparser` 1 call, `luaD_pcall` 3 calls,
+the parser's `f_call` 1 call, and `getS` 2 calls during the short startup sample.
+The trace also exposed the distinct `lua_call_f` callback used by the game's own
+successful closure calls; using the parser callback for the post-load call path
+would return `-1` even though parsing succeeded.
 
 ## CTimer candidate
 
@@ -198,7 +199,8 @@ delta field at `[this+0x48]` changed during the sample. This verifies both the
 1.05 function identity and its `thiscall` register contract.
 
 The native profile is now statically complete for the installed DX9 1.05
-candidate; the next check is an injected bridge smoke test with the built DLL.
+candidate. The injected bridge smoke test below is the runtime gate for enabling
+the profile.
 
 ## Player/entity accessor checkpoint
 
@@ -218,4 +220,14 @@ without installing hooks. They returned the non-sentinel id pair
 `0xA8A665C700009100`), position `(-103.1148, 2264.8376, 154.7369)`, and
 angles `(0, 0, -1.16937)`. This confirms the 1.05 cdecl accessor contract
 against a live story-world entity.
+
+## Injected bridge smoke test
+
+The rebuilt `dinput8.dll` was installed into the exact 1.05 DX9 directory and
+the story save was loaded without a crash. The bridge logged `Bootstrapped v2.0`
+with `direct_tick=1`, installed the mission-sync listener, activated the world
+scanner, and continued reporting live player ids and changing positions. The
+previous repeated `LuaExec rc=-1` errors disappeared after switching the post-load
+closure call from the parser callback at `0x00289D03` to `lua_call_f` at
+`0x00273041`.
 

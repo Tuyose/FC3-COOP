@@ -38,6 +38,8 @@ using PFN_NativeGetLocalPlayerId = uint64_t*(__cdecl*)(uint64_t* out_id);
 using PFN_NativeGetEntityPos = Vec3*(__cdecl*)(Vec3* out_pos, uint32_t id_low, uint32_t id_high);
 using PFN_LuaCFunction = int(__cdecl*)(void* L);
 using PFN_LuaPushStringCdecl = void(__cdecl*)(void* L, const char* cstr);
+using PFN_LuaProtectedParserCdecl = int(__cdecl*)(void* L, void* zio, const char* chunk_name);
+using PFN_LuaDPcallCdecl = int(__cdecl*)(void* L, void* f, void* ud, ptrdiff_t old_top, ptrdiff_t errfunc);
 
 EngineBridge* g_bridge = nullptr;
 void* g_orig_ctimer_update = nullptr;
@@ -106,7 +108,7 @@ constexpr EngineRvaSet kFc3_105Dx9Rvas = {
     0x0028A256u, // luaD_protectedparser
     0x002765FDu, // getS
     0x0028A1C8u, // luaD_pcall
-    0x00289D03u, // f_call
+    0x00273041u, // Lua closure call callback (f_call)
     0x00272AB2u, // lua_pushstring cdecl
 };
 
@@ -130,7 +132,7 @@ constexpr uint8_t kPrologueFc3_105PushString[8]   = {0x55, 0x8B, 0xEC, 0x83, 0x7
 constexpr uint8_t kPrologueFc3_105Parser[10]      = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14, 0x8B, 0x45, 0x0C, 0x83};
 constexpr uint8_t kPrologueFc3_105GetS[10]        = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x0C, 0x8B, 0x48, 0x04, 0x85};
 constexpr uint8_t kPrologueFc3_105Pcall[10]       = {0x55, 0x8B, 0xEC, 0x51, 0x51, 0x53, 0x56, 0x8B, 0x75, 0x08};
-constexpr uint8_t kPrologueFc3_105FCall[10]       = {0x55, 0x8B, 0xEC, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x0C, 0xFF};
+constexpr uint8_t kPrologueFc3_105LuaCallF[10]    = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x0C, 0xFF, 0x70, 0x04, 0xFF};
 
 bool verify_prologue(const ModuleRange& mod, uintptr_t rva, const uint8_t* expected, size_t len, const char* label) {
     if (rva + len > mod.size) {
@@ -1147,6 +1149,7 @@ int run_lua_string_seh(
     uintptr_t fn_getS,
     uintptr_t fn_pcall,
     uintptr_t fn_f_call,
+    bool fc3_105,
     const char* code,
     const char* chunk_name,
     char* err_buf,
@@ -1173,13 +1176,18 @@ int run_lua_string_seh(
 
         int load_rc = 0;
         LuaZIO* zio_ptr = &zio;
-        __asm {
-            push L
-            mov eax, zio_ptr
-            mov ecx, chunk_name
-            call fn_prot_parser
-            add esp, 4
-            mov load_rc, eax
+        if (fc3_105) {
+            auto parser = reinterpret_cast<PFN_LuaProtectedParserCdecl>(fn_prot_parser);
+            load_rc = parser(L, zio_ptr, chunk_name);
+        } else {
+            __asm {
+                push L
+                mov eax, zio_ptr
+                mov ecx, chunk_name
+                call fn_prot_parser
+                add esp, 4
+                mov load_rc, eax
+            }
         }
 
         if (load_rc != 0) {
@@ -1202,15 +1210,20 @@ int run_lua_string_seh(
         LuaCallS* cs_ptr = &cs;
 
         int call_rc = 0;
-        __asm {
-            push old_top
-            push cs_ptr
-            push fn_f_call
-            xor edx, edx
-            mov eax, L
-            call fn_pcall
-            add esp, 12
-            mov call_rc, eax
+        if (fc3_105) {
+            auto pcall = reinterpret_cast<PFN_LuaDPcallCdecl>(fn_pcall);
+            call_rc = pcall(L, reinterpret_cast<void*>(fn_f_call), cs_ptr, old_top, 0);
+        } else {
+            __asm {
+                push old_top
+                push cs_ptr
+                push fn_f_call
+                xor edx, edx
+                mov eax, L
+                call fn_pcall
+                add esp, 12
+                mov call_rc, eax
+            }
         }
 
         // L->stack may have been reallocated by luaD_reallocstack during fn_pcall;
@@ -1238,6 +1251,7 @@ int call_cached_lua_fn_seh(
     void* L,
     uintptr_t fn_pcall,
     uintptr_t fn_f_call,
+    bool fc3_105,
     void* fn_gc,
     int fn_tt,
     char* err_buf,
@@ -1268,15 +1282,20 @@ int call_cached_lua_fn_seh(
         LuaCallS* cs_ptr = &cs;
 
         int call_rc = 0;
-        __asm {
-            push old_top
-            push cs_ptr
-            push fn_f_call
-            xor edx, edx
-            mov eax, L
-            call fn_pcall
-            add esp, 12
-            mov call_rc, eax
+        if (fc3_105) {
+            auto pcall = reinterpret_cast<PFN_LuaDPcallCdecl>(fn_pcall);
+            call_rc = pcall(L, reinterpret_cast<void*>(fn_f_call), cs_ptr, old_top, 0);
+        } else {
+            __asm {
+                push old_top
+                push cs_ptr
+                push fn_f_call
+                xor edx, edx
+                mov eax, L
+                call fn_pcall
+                add esp, 12
+                mov call_rc, eax
+            }
         }
 
         // L->stack may have been reallocated by luaD_reallocstack during fn_pcall;
@@ -1343,7 +1362,7 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
             verify_prologue(range, rvas.lua_protectedparser, kPrologueFc3_105Parser, sizeof(kPrologueFc3_105Parser), "FC3 1.05 luaD_protectedparser") &&
             verify_prologue(range, rvas.lua_getS, kPrologueFc3_105GetS, sizeof(kPrologueFc3_105GetS), "FC3 1.05 lua_getS") &&
             verify_prologue(range, rvas.lua_pcall, kPrologueFc3_105Pcall, sizeof(kPrologueFc3_105Pcall), "FC3 1.05 luaD_pcall") &&
-            verify_prologue(range, rvas.lua_f_call, kPrologueFc3_105FCall, sizeof(kPrologueFc3_105FCall), "FC3 1.05 lua_f_call");
+            verify_prologue(range, rvas.lua_f_call, kPrologueFc3_105LuaCallF, sizeof(kPrologueFc3_105LuaCallF), "FC3 1.05 lua_call callback");
     } else {
         signatures_ok =
             verify_prologue(range, rvas.ctimer_update, kPrologueCTimerUpdate, sizeof(kPrologueCTimerUpdate), "CTimer::Update") &&
@@ -1588,14 +1607,14 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
             if (L != last_lua_state_) {
                 cached_tick_gc_ = nullptr;
                 cached_tick_tt_ = 0;
-                int rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                int rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_, is_fc3_105_,
                                             kCoopBootstrapLua1, "@fc3coop_init1", err_buf, sizeof(err_buf));
                 if (rc == 0) {
-                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_, is_fc3_105_,
                                             kCoopBootstrapLua2, "@fc3coop_init2", err_buf, sizeof(err_buf));
                 }
                 if (rc == 0) {
-                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_, is_fc3_105_,
                                             kCoopBootstrapLua3, "@fc3coop_init3", err_buf, sizeof(err_buf));
                 }
                 if (rc == 0) {
@@ -1610,15 +1629,15 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
             } else {
                 int rc = 0;
                 if (cached_tick_gc_ && cached_tick_tt_ == LUA_TFUNCTION_TAG) {
-                    rc = call_cached_lua_fn_seh(L, fn_lua_pcall_, fn_lua_f_call_,
+                    rc = call_cached_lua_fn_seh(L, fn_lua_pcall_, fn_lua_f_call_, is_fc3_105_,
                                                 cached_tick_gc_, cached_tick_tt_, err_buf, sizeof(err_buf));
                     if (rc == -3) {
-                        rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                        rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_, is_fc3_105_,
                                                 "if FC3Coop_Tick then FC3Coop_Tick() end", "@fc3coop_tick",
                                                 err_buf, sizeof(err_buf));
                     }
                 } else {
-                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_,
+                    rc = run_lua_string_seh(L, fn_lua_protectedparser_, fn_lua_getS_, fn_lua_pcall_, fn_lua_f_call_, is_fc3_105_,
                                             "if FC3Coop_Tick then FC3Coop_Tick() end", "@fc3coop_tick",
                                             err_buf, sizeof(err_buf));
                 }

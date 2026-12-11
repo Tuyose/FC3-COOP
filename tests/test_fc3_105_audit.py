@@ -57,6 +57,7 @@ class TestFc3CandidateAudit(unittest.TestCase):
         self.assertEqual(result["rvas"]["luaD_protectedparser"], "0x0028A256")
         self.assertEqual(result["rvas"]["luaD_pcall"], "0x0028A1C8")
         self.assertEqual(result["rvas"]["f_call"], "0x00289D03")
+        self.assertEqual(result["rvas"]["lua_call_f"], "0x00273041")
 
     def test_dx9_native_player_and_entity_wrappers_have_expected_abi(self) -> None:
         result = audit_fc3_105_lua_abi.audit(GAME_DIR)
