@@ -17,11 +17,17 @@ import puppet_proof  # noqa: E402
 
 # Read only: the originals are copied into a temp folder.
 ORIGINALS = ROOT / "AnkerGames/Games/Far Cry 3-671/Far Cry 3/_fc3_coop_backup/files"
+NATIVE_DLL = ROOT / "build/native_x86/bin/Release/dinput8.dll"
+SKIP_ZIP_AVAILABLE = any(path.is_file() for path in make_friend_package.SKIP_ZIP_CANDIDATES)
 
 
 class FriendPackageTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not NATIVE_DLL.is_file():
+            raise unittest.SkipTest("native dinput8.dll not built")
+        if not SKIP_ZIP_AVAILABLE:
+            raise unittest.SkipTest("SkipCutscenes.zip not available")
         cls.zip = make_friend_package.build()
 
     @unittest.skipUnless((ORIGINALS / "data_win32/patch.fat").is_file(), "original patch not available")
@@ -176,3 +182,4 @@ class FriendPackageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
