@@ -33,6 +33,16 @@ KNOWN_106 = {
     },
 }
 
+# These are exported by the user's 1.05 candidate build in both renderer DLLs.
+# They are recorded as discovery anchors only; an export is not treated as a
+# compatible hook until its ABI and surrounding code have been verified.
+EXPORT_ANCHORS = (
+    "TickDuniaEngine",
+    "PrintToConsole",
+    "FCS_Server_ExecuteConsole",
+    "FCE_Engine_IsConsoleOpen",
+)
+
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -44,6 +54,9 @@ def sha256(path: Path) -> str:
 
 def pe_info(path: Path) -> dict[str, object]:
     pe = pefile.PE(str(path), fast_load=True)
+    pe.parse_data_directories(
+        directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]]
+    )
     try:
         sections = []
         for section in pe.sections:
@@ -56,6 +69,28 @@ def pe_info(path: Path) -> dict[str, object]:
                     "raw_pointer": f"0x{section.PointerToRawData:08X}",
                 }
             )
+        export_anchors: dict[str, object] = {}
+        for symbol in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", ()):
+            if not symbol.name:
+                continue
+            name = symbol.name.decode("ascii", "replace")
+            if name not in EXPORT_ANCHORS:
+                continue
+            rva = int(symbol.address)
+            try:
+                raw_offset = pe.get_offset_from_rva(rva)
+                first_bytes = pe.__data__[raw_offset : raw_offset + 16].hex(" ")
+            except (pefile.PEFormatError, ValueError):
+                raw_offset = None
+                first_bytes = ""
+            export_anchors[name] = {
+                "rva": f"0x{rva:08X}",
+                "raw_offset": (
+                    f"0x{raw_offset:08X}" if raw_offset is not None else None
+                ),
+                "first_bytes": first_bytes,
+            }
+
         return {
             "machine": f"0x{pe.FILE_HEADER.Machine:04X}",
             "timestamp": datetime.fromtimestamp(
@@ -65,6 +100,7 @@ def pe_info(path: Path) -> dict[str, object]:
             "entry_point_rva": f"0x{pe.OPTIONAL_HEADER.AddressOfEntryPoint:08X}",
             "size_of_image": pe.OPTIONAL_HEADER.SizeOfImage,
             "sections": sections,
+            "export_anchors": export_anchors,
         }
     finally:
         pe.close()

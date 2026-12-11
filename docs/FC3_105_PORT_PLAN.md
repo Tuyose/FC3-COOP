@@ -70,3 +70,27 @@ python tools\audit_fc3_build.py "C:\Far Cry 3 Remastered" --output build\fc3_105
 
 The audit is read-only with respect to the game directory.
 
+## Current audit evidence
+
+The first audit of `C:\Far Cry 3 Remastered` produced these core module identities:
+
+| Module | Size | SHA-256 | 1.05 evidence |
+|---|---:|---|---|
+| `bin/FC3.dll` | 29,987,344 | `32fbb31887ff9743032971d1ffc48bd2d0d68b69dd5998a1fa4cdc3a411ecc6c` | DX9 module present |
+| `bin/FC3_d3d11.dll` | 30,057,832 | `84630f7e92081dd097a1898387b3931fbd031c4528b908d7c86e90058c7afeb2` | PE timestamp `2018-05-02` |
+| `data_win32/patch.fat` | 341,232 | `665de3810248f19200c8202aa71dacad19d6f7960d54d16eb7fddaab3542db95` | not the known 1.06 archive |
+
+Both engine DLLs expose the same discovery anchors, with renderer-specific RVAs:
+
+| Anchor | DX9 RVA | DX11 RVA | Status |
+|---|---:|---:|---|
+| `TickDuniaEngine` | `0x00003367` | `0x000032BD` | ABI still to be verified |
+| `PrintToConsole` | `0x00003417` | `0x0000336D` | ABI still to be verified |
+| `FCS_Server_ExecuteConsole` | `0x00B26D2D` | `0x00B1D178` | ABI still to be verified |
+| `FCE_Engine_IsConsoleOpen` | `0x00DEC3B7` | `0x00DC7066` | read-only probe candidate |
+
+These exports are recorded as anchors by `tools/audit_fc3_build.py`; they are not yet
+enabled as hooks. The next native step is to verify the Lua state and player/entity
+accessor ABI against this exact module pair, then add a complete profile guarded by
+the hashes above.
+
