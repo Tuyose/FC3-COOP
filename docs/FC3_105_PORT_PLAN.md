@@ -189,9 +189,12 @@ candidate. It increments the timer frame counter at `[this+0x08]`, refreshes
 the clock/delta fields, and advances the accumulated time fields. Its verified
 prologue is `55 8B EC 83 EC 0C 56 8B F1 FF 46 08`. The function uses the normal
 1.05 x86 `thiscall` shape (`this` in `ECX`), so the 1.06 `ESI` detour cannot be
-reused. Live confirmation is still required in a loaded story world before
-adding it to the native hook profile.
+reused. The loaded story-world trace then confirmed the candidate live for 7
+seconds: it ran 724 times, always with the same `ECX` object (`0x100D0600`),
+the frame counter at `[this+0x08]` advanced from `185100` to `185823`, and the
+delta field at `[this+0x48]` changed during the sample. This verifies both the
+1.05 function identity and its `thiscall` register contract.
 
-The native profile remains disabled until the independent `CTimer::Update` and
-player/entity accessor ABIs are verified.
+The native profile remains disabled until the player/entity accessor ABIs are
+verified.
 
