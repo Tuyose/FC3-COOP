@@ -1,4 +1,4 @@
-"""Audit the verified Lua load/protected-call path in the FC3 1.05 DX9 binary.
+"""Audit the verified Lua and timer ABI candidates in the FC3 1.05 DX9 binary.
 
 This is an offline, read-only PE check.  It deliberately audits only the Lua
 core path that has been established for the installed 1.05 candidate; it does
@@ -20,8 +20,9 @@ EXPECTED_SHA256 = "32fbb31887ff9743032971d1ffc48bd2d0d68b69dd5998a1fa4cdc3a411ec
 
 # These RVAs are intentionally kept separate from the 1.06 EngineRvaSet in
 # native/fc3_campaign_coop.  The native profile must not consume them until
-# CTimer and entity accessor ABIs have also been verified.
+# the timer candidate and entity accessor ABIs have also been verified live.
 LUA_RVAS = {
+    "ctimer_update": 0x00258A2D,
     "lua_load": 0x00273148,
     "lua_pushnumber": 0x00272A34,
     "lua_pushstring": 0x00272AB2,
@@ -32,6 +33,7 @@ LUA_RVAS = {
 }
 
 PROLOGUES = {
+    "ctimer_update": "55 8b ec 83 ec 0c 56 8b f1 ff 46 08",
     "lua_load": "55 8b ec 83 ec 14 83 7d 14 00",
     "lua_pushnumber": "55 8b ec 8b 45 08 8b 48 08",
     "lua_pushstring": "55 8b ec 83 7d 0c 00 75",

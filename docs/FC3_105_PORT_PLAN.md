@@ -182,6 +182,16 @@ startup sample. This removes the remaining uncertainty that the offline RVAs
 were only static lookalikes; the trace still did not install or execute the
 co-op bootstrap.
 
+## CTimer candidate
+
+Offline disassembly identifies `0x00258A2D` as the 1.05 DX9 `CTimer::Update`
+candidate. It increments the timer frame counter at `[this+0x08]`, refreshes
+the clock/delta fields, and advances the accumulated time fields. Its verified
+prologue is `55 8B EC 83 EC 0C 56 8B F1 FF 46 08`. The function uses the normal
+1.05 x86 `thiscall` shape (`this` in `ECX`), so the 1.06 `ESI` detour cannot be
+reused. Live confirmation is still required in a loaded story world before
+adding it to the native hook profile.
+
 The native profile remains disabled until the independent `CTimer::Update` and
 player/entity accessor ABIs are verified.
 

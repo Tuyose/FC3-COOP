@@ -53,6 +53,7 @@ class TestFc3CandidateAudit(unittest.TestCase):
     def test_dx9_lua_load_and_protected_call_path_is_verified(self) -> None:
         result = audit_fc3_105_lua_abi.audit(GAME_DIR)
         self.assertTrue(result["verified"], result)
+        self.assertEqual(result["rvas"]["ctimer_update"], "0x00258A2D")
         self.assertEqual(result["rvas"]["luaD_protectedparser"], "0x0028A256")
         self.assertEqual(result["rvas"]["luaD_pcall"], "0x0028A1C8")
         self.assertEqual(result["rvas"]["f_call"], "0x00289D03")
