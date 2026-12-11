@@ -37,12 +37,15 @@ struct Vec3 {
 using PFN_NativeGetLocalPlayerId = uint64_t*(__cdecl*)(uint64_t* out_id);
 using PFN_NativeGetEntityPos = Vec3*(__cdecl*)(Vec3* out_pos, uint32_t id_low, uint32_t id_high);
 using PFN_LuaCFunction = int(__cdecl*)(void* L);
+using PFN_LuaPushStringCdecl = void(__cdecl*)(void* L, const char* cstr);
 
 EngineBridge* g_bridge = nullptr;
 void* g_orig_ctimer_update = nullptr;
 PFN_LuaCFunction g_orig_do_console_cmd = nullptr;
+PFN_LuaPushStringCdecl g_orig_lua_pushstring_cdecl = nullptr;
 void* g_target_ctimer_update = nullptr;
 void* g_target_do_console_cmd = nullptr;
+void* g_target_lua_pushstring_cdecl = nullptr;
 
 // Verified Patch 1.06 RVA table for FC3.dll (DX9) and FC3_d3d11.dll (DX11)
 struct EngineRvaSet {
@@ -57,6 +60,7 @@ struct EngineRvaSet {
     uintptr_t lua_getS;
     uintptr_t lua_pcall;
     uintptr_t lua_f_call;
+    uintptr_t lua_pushstring_cdecl;
 };
 
 constexpr EngineRvaSet kDx9Rvas = {
@@ -71,6 +75,7 @@ constexpr EngineRvaSet kDx9Rvas = {
     0x01612030u, // getS
     0x01604D90u, // luaD_pcall
     0x01616030u, // f_call
+    0u,          // lua_pushstring cdecl (1.05 only)
 };
 
 constexpr EngineRvaSet kDx11Rvas = {
@@ -85,7 +90,27 @@ constexpr EngineRvaSet kDx11Rvas = {
     0x01622F90u, // getS
     0x01615CD0u, // luaD_pcall
     0x01626F90u, // f_call
+    0u,          // lua_pushstring cdecl (1.05 only)
 };
+
+// Verified against the installed FC3 1.05 DX9 candidate (FC3.dll image size
+// 0x023BC000, file SHA-256 is recorded by tools/audit_fc3_105_lua_abi.py).
+constexpr EngineRvaSet kFc3_105Dx9Rvas = {
+    0x00258A2Du, // CTimer::Update (this in ECX)
+    0x01364BAEu, // DoConsoleCommand Lua binding (cdecl Lua state)
+    0x013230E8u, // GetLocalPlayerId
+    0x0134CF51u, // GetEntityPosition (out, id_low, id_high)
+    0x0134CEE9u, // GetEntityAngles (out, id_low, id_high)
+    0u,          // lua_pushstring with L in ESI (1.06 only)
+    0u,          // g_pLuaMgr (1.06 only; 1.05 captures L from pushstring)
+    0x0028A256u, // luaD_protectedparser
+    0x002765FDu, // getS
+    0x0028A1C8u, // luaD_pcall
+    0x00289D03u, // f_call
+    0x00272AB2u, // lua_pushstring cdecl
+};
+
+constexpr size_t kFc3_105Dx9ImageSize = 0x023BC000u;
 
 constexpr uint8_t kPrologueCTimerUpdate[9]        = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0xFF, 0x46, 0x08};
 constexpr uint8_t kPrologueLuaDoConsole[11]       = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x56, 0x57, 0x8B, 0x7D, 0x08};
@@ -97,6 +122,11 @@ constexpr uint8_t kPrologueLuaProtParser[10]      = {0x55, 0x8B, 0xEC, 0x83, 0xE
 constexpr uint8_t kPrologueLuaGetS[10]            = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x0C, 0x8B, 0x48, 0x04, 0x85};
 constexpr uint8_t kPrologueLuaPcall[10]           = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10, 0x53, 0x56, 0x57, 0x8B};
 constexpr uint8_t kPrologueLuaFCall[10]           = {0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x0C, 0x8B, 0x48, 0x04, 0x8B};
+constexpr uint8_t kPrologueFc3_105Timer[12]       = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0xFF, 0x46, 0x08};
+constexpr uint8_t kPrologueFc3_105Console[11]     = {0x55, 0x8B, 0xEC, 0x51, 0x51, 0x83, 0x65, 0xFC, 0x00, 0x53, 0x8D};
+constexpr uint8_t kPrologueFc3_105Player[5]       = {0x55, 0x8B, 0xEC, 0x51, 0xA1};
+constexpr uint8_t kPrologueFc3_105Entity[14]      = {0x55, 0x8B, 0xEC, 0x51, 0x51, 0x8B, 0x45, 0x0C, 0xFF, 0x75, 0x08, 0x89, 0x45, 0xF8};
+constexpr uint8_t kPrologueFc3_105PushString[8]   = {0x55, 0x8B, 0xEC, 0x83, 0x7D, 0x0C, 0x00, 0x75};
 
 bool verify_prologue(const ModuleRange& mod, uintptr_t rva, const uint8_t* expected, size_t len, const char* label) {
     if (rva + len > mod.size) {
@@ -136,6 +166,22 @@ __declspec(naked) void detour_ctimer_update() {
     }
 }
 
+// Patch 1.05 uses the normal x86 thiscall contract (`this` in ECX), unlike
+// the 1.06 LTCG build above (`this` in ESI).
+__declspec(naked) void detour_ctimer_update_fc3_105() {
+    __asm {
+        push ecx
+        call dword ptr [g_orig_ctimer_update]
+        pop ecx
+        pushad
+        push ecx
+        call dispatch_timer_tick
+        add esp, 4
+        popad
+        ret
+    }
+}
+
 int __cdecl detour_do_console_command(void* L) {
     if (g_bridge) {
         int handled = g_bridge->on_lua_console_command(L);
@@ -144,6 +190,15 @@ int __cdecl detour_do_console_command(void* L) {
         }
     }
     return g_orig_do_console_cmd ? g_orig_do_console_cmd(L) : 0;
+}
+
+void __cdecl detour_lua_pushstring_cdecl(void* L, const char* cstr) {
+    if (g_bridge && L) {
+        g_bridge->capture_lua_state(L);
+    }
+    if (g_orig_lua_pushstring_cdecl) {
+        g_orig_lua_pushstring_cdecl(L, cstr);
+    }
 }
 
 void call_native_get_entity_angles(uintptr_t fn_addr, const uint64_t* id_ptr, Vec3* out_angles) {
@@ -164,6 +219,19 @@ void call_lua_pushstring_esi(uintptr_t fn_addr, void* L, const char* cstr_arg) {
         call fn_addr
         add esp, 4
         pop esi
+    }
+}
+
+void call_lua_pushstring_cdecl(uintptr_t fn_addr, void* L, const char* cstr_arg) {
+    auto fn = reinterpret_cast<PFN_LuaPushStringCdecl>(fn_addr);
+    if (fn) fn(L, cstr_arg);
+}
+
+void call_lua_pushstring(bool fc3_105, uintptr_t esi_fn, uintptr_t cdecl_fn, void* L, const char* cstr_arg) {
+    if (fc3_105) {
+        call_lua_pushstring_cdecl(cdecl_fn, L, cstr_arg);
+    } else {
+        call_lua_pushstring_esi(esi_fn, L, cstr_arg);
     }
 }
 
@@ -205,6 +273,7 @@ bool query_local_player_seh(
     uintptr_t fn_get_player,
     uintptr_t fn_get_pos,
     uintptr_t fn_get_angles,
+    bool entity_accessors_cdecl,
     uint64_t* out_id,
     Vec3* out_pos,
     Vec3* out_angles) {
@@ -223,14 +292,19 @@ bool query_local_player_seh(
             return false;
         }
 
+        const uint32_t id_low = static_cast<uint32_t>(pid & 0xFFFFFFFFULL);
+        const uint32_t id_high = static_cast<uint32_t>(pid >> 32);
         auto get_pos = reinterpret_cast<PFN_NativeGetEntityPos>(fn_get_pos);
         if (get_pos) {
-            get_pos(out_pos,
-                    static_cast<uint32_t>(pid & 0xFFFFFFFFULL),
-                    static_cast<uint32_t>(pid >> 32));
+            get_pos(out_pos, id_low, id_high);
         }
         if (fn_get_angles) {
-            call_native_get_entity_angles(fn_get_angles, &pid, out_angles);
+            if (entity_accessors_cdecl) {
+                auto get_angles = reinterpret_cast<PFN_NativeGetEntityPos>(fn_get_angles);
+                get_angles(out_angles, id_low, id_high);
+            } else {
+                call_native_get_entity_angles(fn_get_angles, &pid, out_angles);
+            }
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1250,18 +1324,36 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
         return false;
     }
 
-    const EngineRvaSet& rvas = is_dx11_ ? kDx11Rvas : kDx9Rvas;
+    is_fc3_105_ = !is_dx11_ && range.size == kFc3_105Dx9ImageSize;
+    const EngineRvaSet& rvas = is_fc3_105_ ? kFc3_105Dx9Rvas : (is_dx11_ ? kDx11Rvas : kDx9Rvas);
 
-    if (!verify_prologue(range, rvas.ctimer_update, kPrologueCTimerUpdate, sizeof(kPrologueCTimerUpdate), "CTimer::Update") ||
-        !verify_prologue(range, rvas.lua_do_console, kPrologueLuaDoConsole, sizeof(kPrologueLuaDoConsole), "Lua_DoConsoleCommand") ||
-        !verify_prologue(range, rvas.get_local_player_id, kPrologueGetLocalPlayerId, sizeof(kPrologueGetLocalPlayerId), "Native_GetLocalPlayerId") ||
-        !verify_prologue(range, rvas.get_entity_pos, kPrologueGetEntityPos, sizeof(kPrologueGetEntityPos), "Native_GetEntityPos") ||
-        !verify_prologue(range, rvas.get_entity_angles, kPrologueGetEntityAngles, sizeof(kPrologueGetEntityAngles), "Native_GetEntityAngles") ||
-        !verify_prologue(range, rvas.lua_pushstring_esi, kPrologueLuaPushStringEsi, sizeof(kPrologueLuaPushStringEsi), "lua_pushstring_esi") ||
-        !verify_prologue(range, rvas.lua_protectedparser, kPrologueLuaProtParser, sizeof(kPrologueLuaProtParser), "luaD_protectedparser") ||
-        !verify_prologue(range, rvas.lua_getS, kPrologueLuaGetS, sizeof(kPrologueLuaGetS), "lua_getS") ||
-        !verify_prologue(range, rvas.lua_pcall, kPrologueLuaPcall, sizeof(kPrologueLuaPcall), "luaD_pcall") ||
-        !verify_prologue(range, rvas.lua_f_call, kPrologueLuaFCall, sizeof(kPrologueLuaFCall), "lua_f_call")) {
+    bool signatures_ok = false;
+    if (is_fc3_105_) {
+        signatures_ok =
+            verify_prologue(range, rvas.ctimer_update, kPrologueFc3_105Timer, sizeof(kPrologueFc3_105Timer), "FC3 1.05 CTimer::Update") &&
+            verify_prologue(range, rvas.lua_do_console, kPrologueFc3_105Console, sizeof(kPrologueFc3_105Console), "FC3 1.05 DoConsoleCommand") &&
+            verify_prologue(range, rvas.get_local_player_id, kPrologueFc3_105Player, sizeof(kPrologueFc3_105Player), "FC3 1.05 GetLocalPlayerId") &&
+            verify_prologue(range, rvas.get_entity_pos, kPrologueFc3_105Entity, sizeof(kPrologueFc3_105Entity), "FC3 1.05 GetEntityPosition") &&
+            verify_prologue(range, rvas.get_entity_angles, kPrologueFc3_105Entity, sizeof(kPrologueFc3_105Entity), "FC3 1.05 GetEntityAngles") &&
+            verify_prologue(range, rvas.lua_pushstring_cdecl, kPrologueFc3_105PushString, sizeof(kPrologueFc3_105PushString), "FC3 1.05 lua_pushstring") &&
+            verify_prologue(range, rvas.lua_protectedparser, kPrologueLuaProtParser, sizeof(kPrologueLuaProtParser), "FC3 1.05 luaD_protectedparser") &&
+            verify_prologue(range, rvas.lua_getS, kPrologueLuaGetS, sizeof(kPrologueLuaGetS), "FC3 1.05 lua_getS") &&
+            verify_prologue(range, rvas.lua_pcall, kPrologueLuaPcall, sizeof(kPrologueLuaPcall), "FC3 1.05 luaD_pcall") &&
+            verify_prologue(range, rvas.lua_f_call, kPrologueLuaFCall, sizeof(kPrologueLuaFCall), "FC3 1.05 lua_f_call");
+    } else {
+        signatures_ok =
+            verify_prologue(range, rvas.ctimer_update, kPrologueCTimerUpdate, sizeof(kPrologueCTimerUpdate), "CTimer::Update") &&
+            verify_prologue(range, rvas.lua_do_console, kPrologueLuaDoConsole, sizeof(kPrologueLuaDoConsole), "Lua_DoConsoleCommand") &&
+            verify_prologue(range, rvas.get_local_player_id, kPrologueGetLocalPlayerId, sizeof(kPrologueGetLocalPlayerId), "Native_GetLocalPlayerId") &&
+            verify_prologue(range, rvas.get_entity_pos, kPrologueGetEntityPos, sizeof(kPrologueGetEntityPos), "Native_GetEntityPos") &&
+            verify_prologue(range, rvas.get_entity_angles, kPrologueGetEntityAngles, sizeof(kPrologueGetEntityAngles), "Native_GetEntityAngles") &&
+            verify_prologue(range, rvas.lua_pushstring_esi, kPrologueLuaPushStringEsi, sizeof(kPrologueLuaPushStringEsi), "lua_pushstring_esi") &&
+            verify_prologue(range, rvas.lua_protectedparser, kPrologueLuaProtParser, sizeof(kPrologueLuaProtParser), "luaD_protectedparser") &&
+            verify_prologue(range, rvas.lua_getS, kPrologueLuaGetS, sizeof(kPrologueLuaGetS), "lua_getS") &&
+            verify_prologue(range, rvas.lua_pcall, kPrologueLuaPcall, sizeof(kPrologueLuaPcall), "luaD_pcall") &&
+            verify_prologue(range, rvas.lua_f_call, kPrologueLuaFCall, sizeof(kPrologueLuaFCall), "lua_f_call");
+    }
+    if (!signatures_ok) {
         log_msg("[EngineBridge] Aborting hook installation due to unverified engine binary bytes.");
         return false;
     }
@@ -1269,7 +1361,8 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
     fn_get_local_player_id_ = range.base + rvas.get_local_player_id;
     fn_get_entity_pos_ = range.base + rvas.get_entity_pos;
     fn_get_entity_angles_ = range.base + rvas.get_entity_angles;
-    fn_lua_pushstring_esi_ = range.base + rvas.lua_pushstring_esi;
+    fn_lua_pushstring_esi_ = rvas.lua_pushstring_esi ? range.base + rvas.lua_pushstring_esi : 0;
+    fn_lua_pushstring_cdecl_ = rvas.lua_pushstring_cdecl ? range.base + rvas.lua_pushstring_cdecl : 0;
     fn_lua_protectedparser_ = range.base + rvas.lua_protectedparser;
     fn_lua_getS_ = range.base + rvas.lua_getS;
     fn_lua_pcall_ = range.base + rvas.lua_pcall;
@@ -1277,15 +1370,26 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
 
     // Extract relocated global singleton addresses directly from the verified instructions / RVAs
     pp_player_mgr_ = *reinterpret_cast<void* const* const*>(fn_get_local_player_id_ + 5);
-    pp_entity_mgr_ = *reinterpret_cast<void* const* const*>(fn_get_entity_pos_ + 17);
-    pp_lua_mgr_ = reinterpret_cast<void* const*>(range.base + rvas.lua_mgr_global);
+    if (is_fc3_105_) {
+        // The 1.05 entity wrappers resolve through the relocated manager global
+        // at static VA 0x11E04A50 (RVA 0x01E04A50).
+        pp_entity_mgr_ = reinterpret_cast<void* const*>(range.base + 0x01E04A50u);
+        pp_lua_mgr_ = nullptr;
+    } else {
+        pp_entity_mgr_ = *reinterpret_cast<void* const* const*>(fn_get_entity_pos_ + 17);
+        pp_lua_mgr_ = reinterpret_cast<void* const*>(range.base + rvas.lua_mgr_global);
+    }
+    observed_lua_state_ = nullptr;
 
     g_bridge = this;
     g_target_ctimer_update = reinterpret_cast<void*>(range.base + rvas.ctimer_update);
     g_target_do_console_cmd = reinterpret_cast<void*>(range.base + rvas.lua_do_console);
 
+    void* timer_detour = is_fc3_105_
+        ? reinterpret_cast<void*>(&detour_ctimer_update_fc3_105)
+        : reinterpret_cast<void*>(&detour_ctimer_update);
     MH_STATUS st1 = MH_CreateHook(g_target_ctimer_update,
-                                  reinterpret_cast<void*>(&detour_ctimer_update),
+                                  timer_detour,
                                   &g_orig_ctimer_update);
     if (st1 != MH_OK) {
         log_msg("[EngineBridge] MH_CreateHook(CTimer::Update) failed: %d", static_cast<int>(st1));
@@ -1301,14 +1405,29 @@ bool EngineBridge::install(HMODULE engine_mod, const char* engine_name, const Co
         return false;
     }
 
+    if (is_fc3_105_) {
+        g_target_lua_pushstring_cdecl = reinterpret_cast<void*>(fn_lua_pushstring_cdecl_);
+        MH_STATUS st3 = MH_CreateHook(g_target_lua_pushstring_cdecl,
+                                      reinterpret_cast<void*>(&detour_lua_pushstring_cdecl),
+                                      reinterpret_cast<void**>(&g_orig_lua_pushstring_cdecl));
+        if (st3 != MH_OK) {
+            log_msg("[EngineBridge] MH_CreateHook(FC3 1.05 lua_pushstring) failed: %d", static_cast<int>(st3));
+            MH_RemoveHook(g_target_do_console_cmd);
+            MH_RemoveHook(g_target_ctimer_update);
+            return false;
+        }
+    }
+
     if (MH_EnableHook(g_target_ctimer_update) != MH_OK ||
-        MH_EnableHook(g_target_do_console_cmd) != MH_OK) {
+        MH_EnableHook(g_target_do_console_cmd) != MH_OK ||
+        (is_fc3_105_ && MH_EnableHook(g_target_lua_pushstring_cdecl) != MH_OK)) {
         log_msg("[EngineBridge] MH_EnableHook failed.");
         return false;
     }
 
     installed_ = true;
-    log_msg("[EngineBridge] Installed verified game-thread tick & zero-I/O Lua bridge on %s (base=0x%08X)",
+    log_msg("[EngineBridge] Installed verified %s game-thread tick & zero-I/O Lua bridge on %s (base=0x%08X)",
+            is_fc3_105_ ? "FC3 1.05" : "FC3 1.06",
             engine_name, static_cast<unsigned>(range.base));
     return true;
 }
@@ -1325,9 +1444,21 @@ void EngineBridge::shutdown() {
         MH_RemoveHook(g_target_do_console_cmd);
         g_target_do_console_cmd = nullptr;
     }
+    if (g_target_lua_pushstring_cdecl) {
+        MH_DisableHook(g_target_lua_pushstring_cdecl);
+        MH_RemoveHook(g_target_lua_pushstring_cdecl);
+        g_target_lua_pushstring_cdecl = nullptr;
+        g_orig_lua_pushstring_cdecl = nullptr;
+    }
     g_bridge = nullptr;
     installed_ = false;
     log_msg("[EngineBridge] Hooks removed cleanly.");
+}
+
+void EngineBridge::capture_lua_state(void* lua_state) {
+    if (is_fc3_105_ && lua_state) {
+        observed_lua_state_ = lua_state;
+    }
 }
 
 void EngineBridge::on_timer_tick(void* timer_obj) {
@@ -1339,12 +1470,13 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
     }
     const uint32_t ticks = tick_count_.fetch_add(1) + 1;
 
-    // Verified CTimer offsets from FC3.dll 0x10657650..0x106576F8:
-    // +0x0C: uint32_t frame_id, +0x38: double game_time, +0x48: double frame_dt, +0x58/+0x59: paused flags
+    // 1.05: +0x08 frame counter, +0x30 game time, +0x48 frame delta.
+    // 1.06: +0x0C frame id, +0x38 game time, +0x48 frame delta,
+    // +0x58/+0x59 paused flags.
     const auto* tbytes = reinterpret_cast<const uint8_t*>(timer_obj);
-    const uint32_t frame_id = *reinterpret_cast<const uint32_t*>(tbytes + 0x0C);
-    const double game_time = *reinterpret_cast<const double*>(tbytes + 0x38);
-    const bool is_paused = (tbytes[0x58] != 0) || (tbytes[0x59] != 0);
+    const uint32_t frame_id = *reinterpret_cast<const uint32_t*>(tbytes + (is_fc3_105_ ? 0x08 : 0x0C));
+    const double game_time = *reinterpret_cast<const double*>(tbytes + (is_fc3_105_ ? 0x30 : 0x38));
+    const bool is_paused = is_fc3_105_ ? false : ((tbytes[0x58] != 0) || (tbytes[0x59] != 0));
 
     uint64_t player_id = INVALID_ENTITY_ID;
     Vec3 pos{};
@@ -1358,6 +1490,7 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
         fn_get_local_player_id_,
         fn_get_entity_pos_,
         fn_get_entity_angles_,
+        is_fc3_105_,
         &player_id,
         &pos,
         &angles);
@@ -1445,7 +1578,7 @@ void EngineBridge::on_timer_tick(void* timer_obj) {
     if (player_loaded && !is_paused && (now_ms - last_lua_tick_ms_) >= 16) {
         if (in_lua_tick_.exchange(true)) return;
         last_lua_tick_ms_ = now_ms;
-        void* L = read_lua_state_seh(pp_lua_mgr_);
+        void* L = is_fc3_105_ ? observed_lua_state_ : read_lua_state_seh(pp_lua_mgr_);
         if (L) {
             char err_buf[256] = {};
             if (L != last_lua_state_) {
@@ -1574,14 +1707,14 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
-    if (std::strcmp(sub, "pop_world_progress") == 0 && net_ && fn_lua_pushstring_esi_) {
+    if (std::strcmp(sub, "pop_world_progress") == 0 && net_ && (fn_lua_pushstring_esi_ || fn_lua_pushstring_cdecl_)) {
         WorldProgressPayload wp{};
         if (net_->consume_world_progress(wp)) {
             char id_str[32] = {};
             std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(wp.entity_id));
             lua_push_bool(L, true);
             lua_push_float(L, static_cast<float>(wp.kind));
-            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            call_lua_pushstring(is_fc3_105_, fn_lua_pushstring_esi_, fn_lua_pushstring_cdecl_, L, id_str);
             return 3;
         }
         lua_push_bool(L, false);
@@ -1765,7 +1898,7 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
-    if (std::strcmp(sub, "pop_world_ent") == 0 && net_ && fn_lua_pushstring_esi_) {
+    if (std::strcmp(sub, "pop_world_ent") == 0 && net_ && (fn_lua_pushstring_esi_ || fn_lua_pushstring_cdecl_)) {
         WorldEntityStatePayload we{};
         if (net_->consume_world_entity_state(we)) {
             last_popped_we_ = we;
@@ -1773,7 +1906,7 @@ int EngineBridge::on_lua_console_command(void* L) {
             std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(net_->entity_ids().to_local(we.entity_id)));
             lua_push_bool(L, true);
             lua_push_float(L, static_cast<float>(we.kind));
-            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            call_lua_pushstring(is_fc3_105_, fn_lua_pushstring_esi_, fn_lua_pushstring_cdecl_, L, id_str);
             lua_push_float(L, static_cast<float>(we.state));
             return 4;
         }
@@ -1791,7 +1924,7 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 6;
     }
 
-    if (std::strcmp(sub, "pop_npc") == 0 && net_ && fn_lua_pushstring_esi_) {
+    if (std::strcmp(sub, "pop_npc") == 0 && net_ && (fn_lua_pushstring_esi_ || fn_lua_pushstring_cdecl_)) {
         NpcEntryWire entry{};
         if (!net_->is_host() && net_->consume_npc_entry(entry)) {
             last_popped_npc_alive_ = (entry.flags & 1u) != 0;
@@ -1799,7 +1932,7 @@ int EngineBridge::on_lua_console_command(void* L) {
             char id_str[32] = {};
             std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(local_id));
             lua_push_bool(L, true);
-            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            call_lua_pushstring(is_fc3_105_, fn_lua_pushstring_esi_, fn_lua_pushstring_cdecl_, L, id_str);
             lua_push_float(L, entry.pos[0]);
             lua_push_float(L, entry.pos[1]);
             lua_push_float(L, entry.pos[2]);
@@ -1815,7 +1948,7 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
-    if (std::strcmp(sub, "pop_vehicle") == 0 && net_ && fn_lua_pushstring_esi_) {
+    if (std::strcmp(sub, "pop_vehicle") == 0 && net_ && (fn_lua_pushstring_esi_ || fn_lua_pushstring_cdecl_)) {
         VehicleStatePayload vs{};
         while (net_->consume_vehicle_state(vs)) {
             if (vs.driver_slot == net_->local_slot()) continue;
@@ -1824,7 +1957,7 @@ int EngineBridge::on_lua_console_command(void* L) {
             char id_str[32] = {};
             std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(local_id));
             lua_push_bool(L, true);
-            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            call_lua_pushstring(is_fc3_105_, fn_lua_pushstring_esi_, fn_lua_pushstring_cdecl_, L, id_str);
             lua_push_float(L, vs.pos[0]);
             lua_push_float(L, vs.pos[1]);
             lua_push_float(L, vs.pos[2]);
@@ -1912,7 +2045,7 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
-    if (std::strcmp(sub, "pop_combat") == 0 && net_ && fn_lua_pushstring_esi_) {
+    if (std::strcmp(sub, "pop_combat") == 0 && net_ && (fn_lua_pushstring_esi_ || fn_lua_pushstring_cdecl_)) {
         ActionReqPayload ev{};
         if (net_->consume_combat_event(ev)) {
             const uint64_t local_id = net_->entity_ids().to_local(ev.target_net_id);
@@ -1920,7 +2053,7 @@ int EngineBridge::on_lua_console_command(void* L) {
             std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(local_id));
             lua_push_bool(L, true);
             lua_push_float(L, static_cast<float>(ev.kind));
-            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
+            call_lua_pushstring(is_fc3_105_, fn_lua_pushstring_esi_, fn_lua_pushstring_cdecl_, L, id_str);
             lua_push_float(L, ev.value);
             return 4;
         }
@@ -1947,15 +2080,15 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 4;
     }
 
-    if (std::strcmp(sub, "pop_entity_spawn") == 0 && net_ && fn_lua_pushstring_esi_) {
+    if (std::strcmp(sub, "pop_entity_spawn") == 0 && net_ && (fn_lua_pushstring_esi_ || fn_lua_pushstring_cdecl_)) {
         EntitySpawnPayload sp{};
         if (!net_->is_host() && net_->consume_entity_spawn(sp)) {
             char id_str[32] = {};
             std::snprintf(id_str, sizeof(id_str), "%llu", static_cast<unsigned long long>(sp.net_id));
             sp.archetype[sizeof(sp.archetype) - 1] = '\0';
             lua_push_bool(L, true);
-            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, id_str);
-            call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, sp.archetype);
+            call_lua_pushstring(is_fc3_105_, fn_lua_pushstring_esi_, fn_lua_pushstring_cdecl_, L, id_str);
+            call_lua_pushstring(is_fc3_105_, fn_lua_pushstring_esi_, fn_lua_pushstring_cdecl_, L, sp.archetype);
             lua_push_float(L, sp.pos[0]);
             lua_push_float(L, sp.pos[1]);
             lua_push_float(L, sp.pos[2]);
@@ -2047,12 +2180,12 @@ int EngineBridge::on_lua_console_command(void* L) {
         return 1;
     }
 
-    if (std::strncmp(sub, "resolve_entity:", 15) == 0 && net_ && fn_lua_pushstring_esi_) {
+    if (std::strncmp(sub, "resolve_entity:", 15) == 0 && net_ && (fn_lua_pushstring_esi_ || fn_lua_pushstring_cdecl_)) {
         unsigned long long net_id = std::strtoull(sub + 15, nullptr, 10);
         uint64_t local_id = net_->entity_ids().to_local(net_id);
         char out[32] = {};
         std::snprintf(out, sizeof(out), "%llu", static_cast<unsigned long long>(local_id));
-        call_lua_pushstring_esi(fn_lua_pushstring_esi_, L, out);
+        call_lua_pushstring(is_fc3_105_, fn_lua_pushstring_esi_, fn_lua_pushstring_cdecl_, L, out);
         return 1;
     }
 

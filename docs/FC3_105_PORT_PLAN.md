@@ -172,8 +172,8 @@ The offline audit also verifies the direct edges `lua_load -> luaD_protectedpars
 `luaD_protectedparser -> luaD_pcall`, `luaD_protectedparser -> f_call`, and
 `luaL_loadbuffer -> getS` against the installed DX9 SHA-256. This establishes the
 1.05 parser ABI needed by the bridge, but it does not yet prove the `CTimer::Update`
-or player/entity accessor ABIs. The 1.05 native profile therefore remains disabled
-until those independent paths are verified.
+or player/entity accessor ABIs. At that checkpoint the 1.05 native profile
+remained disabled until those independent paths were verified.
 
 After restarting the game, a read-only live trace confirmed the same path in the
 actual 1.05 process: `lua_load` 1 call, `luaD_protectedparser` 1 call,
@@ -186,7 +186,9 @@ co-op bootstrap.
 
 Offline disassembly identifies `0x00258A2D` as the 1.05 DX9 `CTimer::Update`
 candidate. It increments the timer frame counter at `[this+0x08]`, refreshes
-the clock/delta fields, and advances the accumulated time fields. Its verified
+the clock/delta fields, and advances the accumulated time fields. The live
+field layout used by the bridge is `[this+0x08]` frame counter,
+`[this+0x30]` game time, and `[this+0x48]` frame delta. Its verified
 prologue is `55 8B EC 83 EC 0C 56 8B F1 FF 46 08`. The function uses the normal
 1.05 x86 `thiscall` shape (`this` in `ECX`), so the 1.06 `ESI` detour cannot be
 reused. The loaded story-world trace then confirmed the candidate live for 7
@@ -195,8 +197,8 @@ the frame counter at `[this+0x08]` advanced from `185100` to `185823`, and the
 delta field at `[this+0x48]` changed during the sample. This verifies both the
 1.05 function identity and its `thiscall` register contract.
 
-The native profile remains disabled until the player/entity accessor ABIs are
-verified.
+The native profile is now statically complete for the installed DX9 1.05
+candidate; the next check is an injected bridge smoke test with the built DLL.
 
 ## Player/entity accessor checkpoint
 
@@ -210,10 +212,10 @@ angle wrapper also returns a `Vec3`:
 | `GetEntityPosition` | `0x0134CF51` | forwards the id pair to the position component and fills three floats |
 | `GetEntityAngles` | `0x0134CEE9` | forwards the id pair to the angle component and fills three floats |
 
-The local-player wrapper was also called once in the loaded 1.05 story process
-without installing a hook. It returned the non-sentinel id pair
+The three wrappers were then called once in the loaded 1.05 story process
+without installing hooks. They returned the non-sentinel id pair
 `low=0x00009100`, `high=0xA8A665C7` (combined display form
-`0xA8A665C700009100`). Position and angle wrappers remain pending one clean
-story-world live call after the instrumentation restart; they are not yet
-enabled in the native profile.
+`0xA8A665C700009100`), position `(-103.1148, 2264.8376, 154.7369)`, and
+angles `(0, 0, -1.16937)`. This confirms the 1.05 cdecl accessor contract
+against a live story-world entity.
 
