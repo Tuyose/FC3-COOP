@@ -9,6 +9,10 @@ import puppet_proof  # noqa: E402
 
 
 class PuppetPatchTest(unittest.TestCase):
+    @unittest.skipUnless(
+        (puppet_proof.WORK / "fc3_master.vanilla.lua").is_file(),
+        "puppet proof fixture not generated; run tools/puppet_proof.py first",
+    )
     def test_patch_parses_and_hooks_once(self):
         vanilla = puppet_proof.WORK / "fc3_master.vanilla.lua"
         out = puppet_proof.patch(vanilla.read_bytes().decode("latin-1"))  # patch() luaparser-validates
@@ -27,3 +31,4 @@ class PuppetPatchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
