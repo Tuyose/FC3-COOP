@@ -101,6 +101,56 @@ def scan_binding_pairs(
     return found
 
 
+def scan_nearby_callbacks(
+    pe: pefile.PE,
+    text_data: bytes,
+    text_rva: int,
+    image_base: int,
+    strings: dict[str, list[dict[str, object]]],
+) -> dict[str, list[dict[str, object]]]:
+    """Find executable `push callback` values immediately before name xrefs.
+
+    FC3's 1.05 binder emits more than one registration shape. This heuristic
+    keeps candidates separate from the stricter two-push registration scan and
+    reports every executable candidate instead of guessing when there is more
+    than one.
+    """
+    found: dict[str, list[dict[str, object]]] = {name: [] for name in TARGET_NAMES}
+    for name, entries in strings.items():
+        seen: set[tuple[int, int]] = set()
+        for entry in entries:
+            string_rva = int(str(entry["rva"]), 16)
+            string_va = image_base + string_rva
+            string_needle = struct.pack("<I", string_va)
+            for string_xref_offset in find_all(text_data, string_needle):
+                for push_offset in range(max(0, string_xref_offset - 32), string_xref_offset):
+                    if text_data[push_offset] != 0x68:
+                        continue
+                    callback_va = struct.unpack_from("<I", text_data, push_offset + 1)[0]
+                    callback_rva = callback_va - image_base
+                    callback_section = section_for_rva(pe, callback_rva)
+                    if callback_section is None or not (callback_section.Characteristics & 0x20000000):
+                        continue
+                    key = (string_xref_offset, callback_rva)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    try:
+                        callback_offset = pe.get_offset_from_rva(callback_rva)
+                        callback_bytes = pe.__data__[callback_offset : callback_offset + 16].hex(" ")
+                    except (pefile.PEFormatError, ValueError):
+                        callback_bytes = ""
+                    found[name].append(
+                        {
+                            "string_xref_rva": f"0x{text_rva + string_xref_offset:08X}",
+                            "callback_rva": f"0x{callback_rva:08X}",
+                            "distance_bytes": string_xref_offset - push_offset,
+                            "callback_first_bytes": callback_bytes,
+                        }
+                    )
+    return found
+
+
 def discover_module(path: Path) -> dict[str, object]:
     pe = pefile.PE(str(path), fast_load=True)
     try:
@@ -148,6 +198,10 @@ def discover_module(path: Path) -> dict[str, object]:
                 for offset in find_all(text_data, needle):
                     direct_xrefs[name].append(f"0x{text_rva + offset:08X}")
 
+        nearby_callbacks = scan_nearby_callbacks(
+            pe, text_data, text_rva, image_base, strings
+        )
+
         exports: dict[str, str] = {}
         pe.parse_data_directories(
             directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]]
@@ -172,6 +226,7 @@ def discover_module(path: Path) -> dict[str, object]:
             "strings": strings,
             "direct_text_xrefs": direct_xrefs,
             "binding_pairs": binding_pairs,
+            "nearby_callback_candidates": nearby_callbacks,
         }
     finally:
         pe.close()

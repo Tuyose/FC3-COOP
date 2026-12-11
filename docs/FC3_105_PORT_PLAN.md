@@ -115,3 +115,17 @@ must not be installed as a replacement for the out-parameter native accessor. Th
 discovery tool therefore emits candidates and leaves the native profile disabled until
 the callback contract and Lua state path are verified together.
 
+The same conservative scan also finds these renderer-specific binding callback
+candidates:
+
+| Binding | DX9 callback RVA | DX11 callback RVA | Native-profile status |
+|---|---:|---:|---|
+| `DoConsoleCommand` | `0x01364BAE` | `0x01359EEC` | hook candidate; Lua ABI pending |
+| `GetEntityPosition` | `0x0134E269` | `0x013435AE` | script binding, not native accessor |
+| `GetEntityAngles` | `0x01350602` | `0x01345947` | script binding, not native accessor |
+
+The addresses are generated from the executable-code relationship between each binding
+name and its registration callback. They are not copied into `engine_bridge.cpp` yet;
+the next check is to verify the callback stack contract and locate a safe Lua execution
+entry point for the exact 1.05 build.
+

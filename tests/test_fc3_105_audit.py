@@ -42,6 +42,13 @@ class TestFc3CandidateAudit(unittest.TestCase):
             self.assertEqual(len(candidates), 1)
             self.assertTrue(candidates[0]["callback_in_executable_section"])
 
+    def test_console_and_entity_binding_candidates_are_unique(self) -> None:
+        result = discover_fc3_105_profile.discover(GAME_DIR)
+        for relative in ("bin/FC3.dll", "bin/FC3_d3d11.dll"):
+            candidates = result["modules"][relative]["nearby_callback_candidates"]
+            for name in ("DoConsoleCommand", "GetEntityPosition", "GetEntityAngles"):
+                self.assertEqual(len(candidates[name]), 1, (relative, name))
+
 
 if __name__ == "__main__":
     unittest.main()
