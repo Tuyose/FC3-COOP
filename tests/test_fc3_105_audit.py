@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import audit_fc3_build  # noqa: E402
+import discover_fc3_105_profile  # noqa: E402
 
 
 GAME_DIR = Path(r"C:\Far Cry 3 Remastered")
@@ -33,6 +34,13 @@ class TestFc3CandidateAudit(unittest.TestCase):
             for anchor in audit_fc3_build.EXPORT_ANCHORS:
                 self.assertRegex(anchors[anchor]["rva"], r"^0x[0-9A-F]{8}$")
                 self.assertTrue(anchors[anchor]["first_bytes"])
+
+    def test_local_player_binding_candidate_is_unique_per_renderer(self) -> None:
+        result = discover_fc3_105_profile.discover(GAME_DIR)
+        for relative in ("bin/FC3.dll", "bin/FC3_d3d11.dll"):
+            candidates = result["modules"][relative]["binding_pairs"]["GetLocalPlayerId"]
+            self.assertEqual(len(candidates), 1)
+            self.assertTrue(candidates[0]["callback_in_executable_section"])
 
 
 if __name__ == "__main__":

@@ -99,3 +99,19 @@ enabled as hooks. The next native step is to verify the Lua state and player/ent
 accessor ABI against this exact module pair, then add a complete profile guarded by
 the hashes above.
 
+## Phase 1 discovery result
+
+`tools/discover_fc3_105_profile.py` finds one executable registration pair for the
+`GetLocalPlayerId` binding in each renderer:
+
+| Renderer | Registration RVA | Callback RVA | Interpretation |
+|---|---:|---:|---|
+| DX9 | `0x007D0AEF` | `0x007D0136` | binding callback candidate |
+| DX11 | `0x007C5C98` | `0x007C52DF` | binding callback candidate |
+
+This is useful evidence, but it is **not** the 1.06 `Native_GetLocalPlayerId` ABI used
+by `engine_bridge.cpp`. The callback is registered through the command/binding layer and
+must not be installed as a replacement for the out-parameter native accessor. The
+discovery tool therefore emits candidates and leaves the native profile disabled until
+the callback contract and Lua state path are verified together.
+
