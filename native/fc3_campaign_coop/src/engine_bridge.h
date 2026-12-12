@@ -25,17 +25,23 @@ public:
     // Invoked from Lua_DoConsoleCommand hook on the Lua / main game thread
     int on_lua_console_command(void* lua_state);
 
+    // Patch 1.05 has no verified Lua-manager global; its cdecl
+    // lua_pushstring path provides a safe live Lua-state observation point.
+    void capture_lua_state(void* lua_state);
+
 private:
     Config cfg_{};
     CoopNet* net_ = nullptr;
     Director* director_ = nullptr;
     bool installed_ = false;
     bool is_dx11_ = false;
+    bool is_fc3_105_ = false;
 
     uintptr_t fn_get_local_player_id_ = 0;
     uintptr_t fn_get_entity_pos_ = 0;
     uintptr_t fn_get_entity_angles_ = 0;
     uintptr_t fn_lua_pushstring_esi_ = 0;
+    uintptr_t fn_lua_pushstring_cdecl_ = 0;
     uintptr_t fn_lua_protectedparser_ = 0;
     uintptr_t fn_lua_getS_ = 0;
     uintptr_t fn_lua_pcall_ = 0;
@@ -43,6 +49,7 @@ private:
     void* const* pp_player_mgr_ = nullptr;
     void* const* pp_entity_mgr_ = nullptr;
     void* const* pp_lua_mgr_ = nullptr;
+    void* observed_lua_state_ = nullptr;
     void* last_lua_state_ = nullptr;
     void* cached_tick_gc_ = nullptr;
     int cached_tick_tt_ = 0;
